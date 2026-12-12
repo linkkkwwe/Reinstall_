@@ -1,0 +1,17 @@
+seq=EF crc8 BAD | crc16 BAD | j1=-156 j2=0 j3=-1600 j4=393 key=0
+seq=F0 crc8 BAD | crc16 BAD | j1=-156 j2=0 j3=-1600 j4=393 key=0
+seq=F1 crc8 BAD | crc16 BAD | j1=-156 j2=0 j3=-1600 j4=393 key=0
+seq=F2 crc8 BAD | crc16 BAD | j1=-156 j2=0 j3=-1600 j4=393 key=0
+seq=F3 crc8 BAD | crc16 BAD | j1=-156 j2=0 j3=-1600 j4=393 key=0
+seq=F4 crc8 BAD | crc16 BAD | j1=-156 j2=0 j3=-1600 j4=393 key=0
+seq=F5 crc8 BAD | crc16 BAD | j1=-156 j2=0 j3=-1600 j4=393 key=0
+seq=F6 crc8 BAD | crc16 BAD | j1=-156 j2=0 j3=-1599 j4=393 key=0
+seq=F7 crc8 BAD | crc16 BAD | j1=-156 j2=0 j3=-1599 j4=393 key=0
+seq=F8 crc8 BAD | crc16 BAD | j1=-156 j2=0 j3=-1600 j4=393 key=0
+seq=FA crc8 BAD | crc16 BAD | j1=-156 j2=0 j3=-1599 j4=393 key=0
+---角度换算(ecd*2*pi/4096)---
+J1: ecd=-156  angle=-0.239 rad
+J2: ecd=0  angle=+0.000 rad
+J3: ecd=-1600  angle=-2.454 rad
+J4: ecd=393  angle=+0.603 rad
+---SUMMARY: crc8 OK 0/11, crc16 OK 0/11---

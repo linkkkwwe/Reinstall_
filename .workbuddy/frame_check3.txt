@@ -1,0 +1,19 @@
+seq=EF crc8 calc=7F rx=D5 BAD  crc16 calc=2085 rx=0C66 BAD
+seq=F0 crc8 calc=12 rx=09 BAD  crc16 calc=B290 rx=8499 BAD
+seq=F1 crc8 calc=23 rx=57 BAD  crc16 calc=8058 rx=F081 BAD
+seq=F2 crc8 calc=70 rx=B5 BAD  crc16 calc=D700 rx=6CA9 BAD
+seq=F3 crc8 calc=41 rx=EB BAD  crc16 calc=E5C8 rx=18B1 BAD
+seq=F4 crc8 calc=D6 rx=68 BAD  crc16 calc=107C rx=5EA7 BAD
+seq=F5 crc8 calc=E7 rx=36 BAD  crc16 calc=22B4 rx=2ABF BAD
+seq=F6 crc8 calc=B4 rx=D4 BAD  crc16 calc=8CB8 rx=B2EC BAD
+seq=F7 crc8 calc=85 rx=8A BAD  crc16 calc=BE70 rx=C6F4 BAD
+seq=F8 crc8 calc=AB rx=CB BAD  crc16 calc=B74B rx=38F4 BAD
+seq=FA crc8 calc=C9 rx=77 BAD  crc16 calc=2B8F rx=D4BF BAD
+--- 数据段 ---
+j1_ecd: raw=65380 signed=-156 angle=-0.2393 rad
+j2_ecd: raw=0 signed=0 angle=+0.0000 rad
+j3_ecd: raw=63936 signed=-1600 angle=-2.4544 rad
+j4_ecd: raw=393 signed=393 angle=+0.6029 rad
+key: 0
+reset: 0
+crc8 OK 0/11  crc16 OK 0/11

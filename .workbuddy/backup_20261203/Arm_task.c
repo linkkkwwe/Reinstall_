@@ -1,0 +1,868 @@
+#include "Arm_task.h"
+#include "main.h"
+#include "cmsis_os.h"
+#include "user_lib.h"
+#include "pid.h"
+#include "arm_control.h"
+#include "math.h"
+#include "Angle_to_Rad.h"
+#include "delay.h"
+#include "can_buffer.h"
+#include "stdio.h"
+#include "string.h" 
+ARM_ctrl_t local_ctrl;  // 局部变量用于保存数据副本
+
+static void arm_set_mode(arm_control_t *arm_set_mode_set);
+static void arm_mode_change_control_transit(arm_control_t *arm_mode_change);
+static fp32 motor_ecd_to_angle_change(fp32 pos, fp32 offset);
+static void Arm_feedback_update(arm_control_t *feedback_update);
+static void DM_joint_relative_angle_limit(DM_Motor_t *arm_motor,fp32 joint_angle);
+static void arm_set_control(arm_control_t *set_control);
+static void DM_joint_raw_angle_control(DM_Motor_t *arm_motor);
+static void DM_joint_relative_angle_control(DM_Motor_t *arm_motor);
+static void arm_control_loop(arm_control_t *control_loop);
+void arm_offset_init(arm_control_t *init);
+static void get_arm_control_data(arm_control_t *get_data);
+static void arm_init(arm_control_t *init);
+
+
+
+fp32 JOINT1_init_DM4310_KP = 2.0f;//1.0f;  
+fp32 JOINT1_init_DM4310_KD =0.2f;//0.1f;
+fp32 JOINT2_init_DM10010_KP = 5.0f;//5.f;
+fp32 JOINT2_init_DM10010_KD = 1.0f;//1.0f;
+fp32 JOINT3_init_DM8009_KP = 5.0f;//30
+fp32 JOINT3_init_DM8009_KD = 1.0f;//3
+fp32 JOINT4_init_DM6220_KP = 0.4f;
+fp32 JOINT4_init_DM6220_KD = 0.2f;		
+
+
+		
+fp32 JOINT1_DM4310_KP = 20.0f;//原45.0f：J1换DM-J4340(峰值27Nm)，同KP饱和力矩x2.7，降刚度
+fp32 JOINT1_DM4310_KD = 0.8f;//原2.0f：4340输出转速仅5.5rad/s，原KD在满速时阻尼高达11Nm
+fp32 JOINT1_DM4310_TOR =0.0f;//力矩初始输出，对静态机械臂进行静态补偿
+fp32 JOINT2_DM10010_KP = 20.0f;//原100.0f：J2换DM-J4310(峰值7Nm)，KP100会在0.07rad就饱和=必过温
+fp32 JOINT2_DM10010_KD = 2.0f;//原5.0f：配合小电机降阻尼
+fp32 JOINT2_DM10010_TOR =-0.0f;//-1.2f;
+fp32 JOINT3_DM8009_KP = 15.0f;//原80.0f：J3换DM-J4310，且J3此前KP80+大误差就过温(err 0x0C)
+fp32 JOINT3_DM8009_KD = 1.5f;//原4.0f
+fp32 JOINT3_DM8009_TOR =0.0f;
+fp32 JOINT4_DM6220_KP = 1.0f;//原0.4f：J4换DM-J4340，腕部稍提刚度
+fp32 JOINT4_DM6220_KD = 0.2f;
+fp32 JOINT4_DM6220_TOR = 0.0f;
+
+//自定义控制器pd
+fp32 JOINT1_CONTORL_KP = 15.0f;//原20.0f：J1=4340，降刚度防饱和
+fp32 JOINT1_CONTORL_KD = 0.8f;//原1.8f：4340满速5.5rad/s
+fp32 JOINT1_CONTORL_TOR =0.0f;
+fp32 JOINT2_CONTORL_KP = 15.0f;//原60.0f：J2=4310(7Nm)
+fp32 JOINT2_CONTORL_KD = 1.5f;//原3.5f
+fp32 JOINT2_CONTORL_TOR =0.0f;
+fp32 JOINT3_CONTORL_KP = 12.0f;//原60.0f：J3=4310(7Nm)
+fp32 JOINT3_CONTORL_KD = 1.2f;//原3.5f
+fp32 JOINT3_CONTORL_TOR =0.0f;
+fp32 JOINT4_CONTORL_KP = 1.0f;  
+fp32 JOINT4_CONTORL_KD = 0.2f;//原0.5f：4340满速5.5rad/s
+fp32 JOINT4_CONTORL_TOR =0.0f;
+
+
+
+
+
+//motor enconde value format, range[0-8191]
+//电机编码值规整 0—8191
+#define ecd_format(ecd)         \
+    {                           \
+        if ((ecd) > ECD_RANGE)  \
+            (ecd) -= ECD_RANGE; \
+        else if ((ecd) < 0)     \
+            (ecd) += ECD_RANGE; \
+    }	
+		
+
+//motor current 
+//发送的电机电流
+ fp32  j1_can_set_current = 0, j2_can_set_current = 0, j3_can_set_current = 0, j4_can_set_current=0;		
+	
+		//gimbal control data
+//机械臂控制所有相关数据
+arm_control_t arm_control;			
+//Arm_Joint arm_joint_behavour_set;	 
+Joint_angle joint_angle_set;		
+
+// 做法：目标每周期(2ms)只允许向读数靠近 CUSTOM_TARGET_SLEW_STEP——
+
+// 每个关节的跟随状态：0=未进档(需取基准) 1=过渡期(慢速滑向旋钮位置) 2=跟随期(直接跟)
+static uint8_t custom_track_state[4] = {0, 0, 0, 0};
+// 过渡期速率：0.01 rad/2ms ≈ 5 rad/s，1.6 rad 的进档差值约 0.32 s 滑完。
+// 嫌进档滑得太慢就调大，想更缓就调小。
+#define CUSTOM_TARGET_SLEW_STEP  0.001f
+// 跟随期速率：0.05 rad/2ms = 25 rad/s，人手拧旋钮永远碰不到这个上限，
+// 所以跟随期等效于"直接跟"；但仍保留限速，万一串口毛刺让读数瞬移，
+// 目标最多以 25 rad/s 追，不会瞬间冲出去。
+#define CUSTOM_TARGET_SLEW_FAST  0.05f
+// 距目标小于这个值(约 3 度)就认为过渡完成，切入跟随期。
+#define CUSTOM_ALIGN_BAND        0.05f
+
+void arm_task(void const *pvParameters)
+{
+  	TickType_t xLastWakeTime;
+    const TickType_t xFrequency = 2; // 1ms周期
+    //wait a time 等待电机初始化
+    vTaskDelay(Arm_INIT_time);
+	
+	  arm_init(&arm_control);//读出电机的各种值和读出遥控器
+    arm_offset_init(&arm_control);//初始化电机的值
+	  
+    Arm_feedback_update(&arm_control);//反馈值
+		 
+	      xLastWakeTime = xTaskGetTickCount();
+	while(1)
+	{
+		    CAN_RxBuf_Process();
+	      arm_set_mode(&arm_control);//给结构设置模式
+		    arm_mode_change_control_transit(&arm_control);//改变模式时需要确保不会出现错误
+	      Arm_feedback_update(&arm_control);//反馈更新的值
+	      get_arm_control_data(&arm_control); // 解析最新数据，生成 joint_angle_set 目标角度
+		    arm_set_control(&arm_control);      // 步骤2：基于最新的 joint_angle_set 设置控制目标
+		    arm_control_loop(&arm_control);     // 步骤3：计算电机控制量
+		  //控制量赋值
+		   
+        j1_can_set_current = arm_control.arm_j1_motor.given_current;
+        j2_can_set_current = arm_control.arm_j2_motor.given_current;
+        j3_can_set_current = arm_control.arm_j3_motor.given_current;
+        j4_can_set_current = arm_control.arm_j4_motor.given_current;
+		
+      if(arm_control.arm_j1_motor.arm_motor_mode==ARM_MOTOR_RAW)//当机械臂为无力模式的时候，全部电机模式为ARM_MOTOR_RAW模式
+        {
+					DMM_mit_ctrl(CAN_joint1_MOTOR_ID, j1_can_set_current, 0, 0, 0, 0);//kp,kd设置为0没有力矩输出
+					DMM_mit_ctrl(CAN_joint2_MOTOR_ID, j2_can_set_current, 0, 0, 0, 0);    
+					DMM_mit_ctrl(CAN_joint3_MOTOR_ID, j3_can_set_current, 0, 0, 0, 0);//kp,kd设置为0没有力矩输出			
+					DMM_mit_ctrl(CAN_joint4_MOTOR_ID, j4_can_set_current, 0, 0, 0, 0);//kp,kd设置为0没有力矩输出
+
+			
+				}
+			else if(arm_control.arm_j1_motor.arm_motor_mode==ARM_MOTOR_INIT)	
+			{
+			 
+				DMM_mit_ctrl(CAN_joint1_MOTOR_ID, j1_can_set_current, 0, JOINT1_init_DM4310_KP, JOINT1_init_DM4310_KD, 0);//kp,kd设置为0没有力矩输出
+				DMM_mit_ctrl(CAN_joint2_MOTOR_ID, j2_can_set_current, 0, JOINT2_init_DM10010_KP, JOINT2_init_DM10010_KD, 0);    
+				DMM_mit_ctrl(CAN_joint3_MOTOR_ID, j3_can_set_current, 0, JOINT3_init_DM8009_KP, JOINT3_init_DM8009_KD, 0);//kp,kd设置为0没有力矩输出
+				DMM_mit_ctrl(CAN_joint4_MOTOR_ID, j4_can_set_current, 0, JOINT4_init_DM6220_KP, JOINT4_init_DM6220_KD, 0);//kp,kd设置为0没有力矩输出
+			}
+			else if (arm_control.arm_j1_motor.arm_motor_mode==ARM_MOTOR_ENCONDE)
+			{
+		  
+			DMM_mit_ctrl(CAN_joint1_MOTOR_ID, j1_can_set_current, 0, JOINT1_DM4310_KP,  JOINT1_DM4310_KD, JOINT1_DM4310_TOR);//kp,kd设置为0没有力矩输出		
+			DMM_mit_ctrl(CAN_joint2_MOTOR_ID, j2_can_set_current, 0, JOINT2_DM10010_KP, JOINT2_DM10010_KD, JOINT2_DM10010_TOR);    
+			DMM_mit_ctrl(CAN_joint3_MOTOR_ID, j3_can_set_current, 0, JOINT3_DM8009_KP,  JOINT3_DM8009_KD, JOINT3_DM8009_TOR);//kp,kd设置为0没有力矩输出
+			DMM_mit_ctrl(CAN_joint4_MOTOR_ID, j4_can_set_current, 0, JOINT4_DM6220_KP,  JOINT4_DM6220_KD, JOINT4_DM6220_TOR);//kp,kd设置为0没有力矩输出		
+			
+				}
+				else if (arm_control.arm_j1_motor.arm_motor_mode==ARM_MOTOR_CONTROL)
+			{
+		  
+			DMM_mit_ctrl(CAN_joint1_MOTOR_ID,j1_can_set_current, 0,JOINT1_CONTORL_KP,  JOINT1_CONTORL_KD, JOINT1_CONTORL_TOR);//kp,kd设置为0没有力矩输出		
+			DMM_mit_ctrl(CAN_joint2_MOTOR_ID, j2_can_set_current, 0, JOINT2_CONTORL_KP,  JOINT2_CONTORL_KD, -0.3);    
+			DMM_mit_ctrl(CAN_joint3_MOTOR_ID, j3_can_set_current, 0, JOINT3_CONTORL_KP,  JOINT3_CONTORL_KD, 0.5);//kp,kd设置为0没有力矩输出
+			DMM_mit_ctrl(CAN_joint4_MOTOR_ID, j4_can_set_current, 0, JOINT4_CONTORL_KP,  JOINT4_CONTORL_KD, JOINT4_CONTORL_TOR);//kp,kd设置为0没有力矩输出		
+			}
+
+		   vTaskDelayUntil(&xLastWakeTime, xFrequency);
+
+   
+   }
+}
+
+
+
+
+uint16_t JOINT1_INIT_OFFSET_ECD=0.0f;  
+uint16_t JOINT2_INIT_OFFSET_ECD=0.0f; 
+uint16_t JOINT3_INIT_OFFSET_ECD=0.0f;
+uint16_t JOINT4_INIT_OFFSET_ECD=0.0f; 
+
+
+#define JOINT1_DIR  1
+#define JOINT2_DIR  1
+#define JOINT3_DIR  1
+#define JOINT4_DIR  -1
+//确定自定义控制器的方向和工程的适配
+static const int8_t joint_dir[4] = {JOINT1_DIR, JOINT2_DIR, JOINT3_DIR, JOINT4_DIR};
+#define ECD_MAX 4096
+#define ECD_HALF (ECD_MAX / 2)
+
+//static uint16_t last_arm_reset_state = 0;
+
+
+static void get_arm_control_data(arm_control_t *get_data) {
+    if (get_data == NULL || get_data->arm_ctrl == NULL) return;
+    
+    static bool is_global_init = false;
+    if(!is_global_init) {
+        memset(joint_multi_circle, 0, sizeof(joint_multi_circle));
+        is_global_init = true;
+    }
+
+    // 进入临界区，复制 joint_data
+    taskENTER_CRITICAL();
+    local_ctrl.joint_data = get_data->arm_ctrl->joint_data;
+    taskEXIT_CRITICAL();
+
+    // 1. 获取原始编码器值并加上偏移修正
+    uint16_t raw_ecd[4] = {
+        local_ctrl.joint_data.joint4_ecd,
+        local_ctrl.joint_data.joint2_ecd,
+        local_ctrl.joint_data.joint1_ecd,
+        local_ctrl.joint_data.joint3_ecd
+    };
+    uint16_t joint_ecd[4];
+    joint_ecd[0] = (raw_ecd[0] + JOINT1_INIT_OFFSET_ECD) & 0xFFF;
+    joint_ecd[1] = (raw_ecd[1] + JOINT2_INIT_OFFSET_ECD) & 0xFFF;
+    joint_ecd[2] = (raw_ecd[2] + JOINT3_INIT_OFFSET_ECD) & 0xFFF;
+    joint_ecd[3] = (raw_ecd[3] + JOINT4_INIT_OFFSET_ECD) & 0xFFF;
+
+    // 2. 第一次运行时初始化（保持不变）
+    static bool first_run = true;
+    if(first_run) {
+        for(int i = 0; i < 4; i++) {
+            joint_multi_circle[i].last_ecd = joint_ecd[i];
+            joint_multi_circle[i].ecd_init = joint_ecd[i];
+            joint_multi_circle[i].circle_cnt = 0;
+            joint_multi_circle[i].total_angle = 0.0f;
+        }
+        first_run = false;
+        return;  // 第一次只初始化，不计算角度
+    }
+
+    
+    static uint16_t last_key = 0;  // 记录上一次按键状态
+    uint16_t current_key = get_data->Arm_rc_ctrl ? get_data->Arm_rc_ctrl->key.v : 0;
+    
+    if ((current_key & KEY_PRESSED_OFFSET_Z) && !(last_key & KEY_PRESSED_OFFSET_Z)) {
+        for(int i = 0; i < 4; i++) {
+            joint_multi_circle[i].last_ecd = joint_ecd[i];
+            joint_multi_circle[i].ecd_init = joint_ecd[i];
+            joint_multi_circle[i].circle_cnt = 0;
+            joint_multi_circle[i].total_angle = 0.0f;
+        }
+    }
+    last_key = current_key;
+ 
+
+    // 3. 正常角度计算（多圈处理）
+    fp32 joint_rad[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for(uint8_t i = 0; i < 4; i++) {
+        MultiCircleData_t *circle = &joint_multi_circle[i];
+        uint16_t curr_ecd = joint_ecd[i];
+        int16_t short_diff = (int16_t)curr_ecd - (int16_t)circle->last_ecd;
+
+        if(short_diff < -ECD_HALF) {
+            int32_t long_diff = (int32_t)curr_ecd + ECD_MAX - (int32_t)circle->last_ecd;
+            if(long_diff > 0 && long_diff < ECD_HALF) {
+                circle->circle_cnt++;
+            }
+        }
+        else if(short_diff > ECD_HALF) {
+            int32_t long_diff = (int32_t)curr_ecd - ECD_MAX - (int32_t)circle->last_ecd;
+            if(long_diff < 0 && long_diff > -ECD_HALF) {
+                circle->circle_cnt--;
+            }
+        }
+
+        int32_t total_ecd = (int32_t)curr_ecd - (int32_t)circle->ecd_init
+                          + circle->circle_cnt * ECD_MAX;
+        float angle = total_ecd * MOTOR_ECD_TO_RAD * joint_dir[i];
+
+        joint_rad[i] = angle;
+        circle->total_angle = angle;
+        circle->last_ecd = curr_ecd;
+    }
+
+    // 4. 设置关节角度（输出到全局变量）
+    joint_angle_set.joint1_angle = joint_rad[0];
+    joint_angle_set.joint2_angle = joint_rad[1];
+    joint_angle_set.joint3_angle = joint_rad[2];
+    joint_angle_set.joint4_angle = joint_rad[3];
+
+    // 不在自定义控制器模式时把跟随状态复位。
+    // 无力模式(ARM_MOTOR_RAW)走的是 DM_joint_raw_angle_control，不经过
+    // DM_joint_relative_angle_limit，所以必须在每周期都会执行到的这里清，
+    // 否则 自定义 -> 无力(手掰过) -> 自定义 时斜坡起点不对，进档会先滑错方向。
+    if (arm_behaviour != ARM_CUSTOM_ANGLE)
+    {
+        custom_track_state[0] = 0;
+        custom_track_state[1] = 0;
+        custom_track_state[2] = 0;
+        custom_track_state[3] = 0;
+    }
+}
+/**
+  * @brief          初始化"arm_control"变量，包括pid初始化， 遥控器指针初始化，机械臂电机指针初始化
+  * @param[out]     init:"arm_control"变量指针.
+  * @retval         none
+  */
+static void arm_init(arm_control_t *init)
+{
+
+		//电机数据指针获取
+    init->arm_j1_motor.arm_motor_measure = get_DM_joint1_motor_measure_point();
+    init->arm_j2_motor.arm_motor_measure = get_DM_joint2_motor_measure_point();
+    init->arm_j3_motor.arm_motor_measure = get_DM_joint3_motor_measure_point();
+    init->arm_j4_motor.arm_motor_measure = get_DM_joint4_motor_measure_point();
+    init->arm_jiazhua_motor.arm_motor_measure=get_DM_jiazhuan_motor_measure_point();
+		
+    //遥控器数据指针获取
+    init->Arm_rc_ctrl = get_remote_control_point();//DBUS遥控器指针
+		init->arm_ctrl = get_arm_control_point();//机械臂指针
+     vTaskDelay(motor_time);
+     DMM_enable_motor_mode(CAN_joint1_MOTOR_ID,MIT_MODE);
+		 vTaskDelay(motor_time);
+     DMM_enable_motor_mode(CAN_joint2_MOTOR_ID,MIT_MODE);
+	   vTaskDelay(motor_time);
+     DMM_enable_motor_mode(CAN_joint3_MOTOR_ID,MIT_MODE);
+     vTaskDelay(motor_time);
+     DMM_enable_motor_mode(CAN_joint4_MOTOR_ID,MIT_MODE);
+		 vTaskDelay(motor_time);
+		 DMM_enable_motor_mode(CAN_jiazhua_MOTOR_ID,MIT_MODE); 
+		 vTaskDelay(motor_time);
+    //初始化电机模式
+    init->arm_j1_motor.arm_motor_mode = init->arm_j1_motor.last_arm_motor_mode = ARM_MOTOR_RAW;
+    init->arm_j2_motor.arm_motor_mode = init->arm_j2_motor.last_arm_motor_mode = ARM_MOTOR_RAW;
+    init->arm_j3_motor.arm_motor_mode = init->arm_j3_motor.last_arm_motor_mode = ARM_MOTOR_RAW;
+    init->arm_j4_motor.arm_motor_mode = init->arm_j4_motor.last_arm_motor_mode = ARM_MOTOR_RAW;
+ 
+ 
+
+    Arm_feedback_update(init);
+
+    //将电机初始的角度与角速度初始化为目标角度与速度
+    init->arm_j1_motor.relative_angle_set = init->arm_j1_motor.relative_angle;
+    init->arm_j2_motor.relative_angle_set = init->arm_j2_motor.relative_angle;
+    init->arm_j3_motor.relative_angle_set = init->arm_j3_motor.relative_angle;
+		init->arm_j4_motor.relative_angle_set = init->arm_j4_motor.relative_angle;
+   
+
+}
+
+/*@brief 初始化机械臂关节偏移量与角度范围
+ * 初始位姿的电机偏移量根据实际情况修改。
+ */
+
+void arm_offset_init(arm_control_t *init)
+{
+	
+	  //上电记录输出轴位置作为电机偏移
+	  //fp32 joint1_init_rad=-0.0036239624;
+    init->arm_j1_motor.offset_rad = -0.0036239624;
+    init->arm_j1_motor.max_relative_angle = PI;
+    init->arm_j1_motor.min_relative_angle = -PI;//正反移动180度
+//    fp32 joint2_init_rad=0.0f;
+//	 fp32 joint3_init_rad=0.0f;
+    init->arm_j2_motor.offset_rad = -0.998512268;
+    init->arm_j2_motor.max_relative_angle = 0.0f;
+    init->arm_j2_motor.min_relative_angle = -3/2*PI;//这个也是
+	
+    init->arm_j3_motor.offset_rad = 3.10044289;
+    init->arm_j3_motor.max_relative_angle = 0;
+    init->arm_j3_motor.min_relative_angle = -2*PI;//在最大在这个角度上移动
+    
+    init->arm_j4_motor.offset_rad = -2.69684124;
+    init->arm_j4_motor.max_relative_angle = 2*PI;
+    init->arm_j4_motor.min_relative_angle = -2*PI;//正反移动180度
+	
+}
+
+
+
+/**
+  * @brief          控制循环，根据控制设定值，计算电机电流值，进行控制
+  * @param[out]     arm_control_loop:"arm_control"变量指针.
+  * @retval         none
+  */
+static void arm_control_loop(arm_control_t *control_loop)
+{
+    if (control_loop == NULL)
+    {
+        return;
+    }
+    if (control_loop->arm_j1_motor.arm_motor_mode == ARM_MOTOR_RAW)
+    {
+        DM_joint_raw_angle_control(&control_loop->arm_j1_motor);
+    }
+		 
+		else if (control_loop->arm_j1_motor.arm_motor_mode == ARM_MOTOR_INIT)
+    {
+        DM_joint_relative_angle_control(&control_loop->arm_j1_motor);
+    }
+
+    else if (control_loop->arm_j1_motor.arm_motor_mode == ARM_MOTOR_ENCONDE)
+    {
+        DM_joint_relative_angle_control(&control_loop->arm_j1_motor);
+    }
+     else if (control_loop->arm_j1_motor.arm_motor_mode == ARM_MOTOR_CONTROL)
+    {
+        DM_joint_relative_angle_control(&control_loop->arm_j1_motor);
+    }
+		
+    if (control_loop->arm_j2_motor.arm_motor_mode == ARM_MOTOR_RAW)
+    {
+        DM_joint_raw_angle_control(&control_loop->arm_j2_motor);
+    }
+		 else if (control_loop->arm_j2_motor.arm_motor_mode == ARM_MOTOR_INIT)
+    {
+        DM_joint_relative_angle_control(&control_loop->arm_j2_motor);
+    }
+    else if (control_loop->arm_j2_motor.arm_motor_mode == ARM_MOTOR_ENCONDE)
+    {
+        DM_joint_relative_angle_control(&control_loop->arm_j2_motor);
+    }
+		else if (control_loop->arm_j2_motor.arm_motor_mode == ARM_MOTOR_CONTROL)
+    {
+        DM_joint_relative_angle_control(&control_loop->arm_j2_motor);
+    }
+
+    if (control_loop->arm_j3_motor.arm_motor_mode == ARM_MOTOR_RAW)
+    {
+        DM_joint_raw_angle_control(&control_loop->arm_j3_motor);
+    }
+		    else if (control_loop->arm_j3_motor.arm_motor_mode == ARM_MOTOR_INIT)
+    {
+        DM_joint_relative_angle_control(&control_loop->arm_j3_motor);
+    }
+    else if (control_loop->arm_j3_motor.arm_motor_mode == ARM_MOTOR_ENCONDE)
+    {
+        DM_joint_relative_angle_control(&control_loop->arm_j3_motor);
+    }
+       else if (control_loop->arm_j3_motor.arm_motor_mode == ARM_MOTOR_CONTROL)
+    {
+        DM_joint_relative_angle_control(&control_loop->arm_j3_motor);
+    }
+		
+    if (control_loop->arm_j4_motor.arm_motor_mode == ARM_MOTOR_RAW)
+    {
+        DM_joint_raw_angle_control(&control_loop->arm_j4_motor);
+    }
+		  else if (control_loop->arm_j4_motor.arm_motor_mode == ARM_MOTOR_INIT)
+    {
+        DM_joint_relative_angle_control(&control_loop->arm_j4_motor);
+    }
+    else if (control_loop->arm_j4_motor.arm_motor_mode == ARM_MOTOR_ENCONDE)
+    {
+        DM_joint_relative_angle_control(&control_loop->arm_j4_motor);
+    }
+    else if (control_loop->arm_j4_motor.arm_motor_mode == ARM_MOTOR_CONTROL)
+    {
+        DM_joint_relative_angle_control(&control_loop->arm_j4_motor);
+    }
+
+	
+		
+}
+
+
+static void DM_joint_raw_angle_control(DM_Motor_t *arm_motor)
+{
+    if (arm_motor == NULL)
+    {
+        return;
+    }
+    arm_motor->current_set = arm_motor->raw_cmd_current;
+    arm_motor->given_current = arm_motor->current_set;
+}
+
+//达妙电机采用电机内部的MIT模式的位置控制，直接发送控制位置
+static void DM_joint_relative_angle_control(DM_Motor_t *arm_motor)
+{
+    if (arm_motor == NULL)
+    {
+        return;
+    }
+    if(arm_motor==&(arm_control.arm_j1_motor))
+    {
+#if JOINT1_TURN
+    arm_motor->current_set = arm_motor->relative_angle_set ;
+#else
+    arm_motor->current_set = -arm_motor->relative_angle_set ;
+#endif
+    }
+    if(arm_motor==&(arm_control.arm_j2_motor))
+    {
+#if JOINT2_TURN
+    arm_motor->current_set = arm_motor->relative_angle_set ;
+#else
+    arm_motor->current_set = -arm_motor->relative_angle_set ;
+#endif
+    }
+		    if(arm_motor==&(arm_control.arm_j3_motor))
+    {
+#if JOINT3_TURN
+    arm_motor->current_set = arm_motor->relative_angle_set ;
+#else
+    arm_motor->current_set = -arm_motor->relative_angle_set ;
+#endif
+    }
+   
+		    if(arm_motor==&(arm_control.arm_j4_motor))
+    {
+#if JOINT4_TURN
+    arm_motor->current_set = arm_motor->relative_angle_set ;
+#else
+    arm_motor->current_set = -arm_motor->relative_angle_set ;
+#endif
+    }
+    arm_motor->given_current = arm_motor->current_set + arm_motor->offset_rad;
+		
+			
+		
+}
+/**
+  * @brief          设置机械臂控制设定值，控制值是通过arm_behaviour_control_set函数设置的
+  *                 该函数相当于是获取控制值
+  * @param[out]     set_control:"arm_control"变量指针.
+  * @retval         none
+  */
+
+static void arm_set_control(arm_control_t *set_control)
+{
+    if (set_control == NULL)
+    {
+        return;
+    }
+   
+    fp32 add_j1 = 0.0f;
+    fp32 add_j2 = 0.0f;
+    fp32 add_j3 = 0.0f;
+    fp32 add_j4 = 0.0f;
+	  
+    Arm_behaviour_control_set(&add_j1, &add_j2,&add_j3,&add_j4 ,set_control);
+
+    // -------------------------- Joint1：根据模式设置目标 --------------------------
+    if (set_control->arm_j1_motor.arm_motor_mode == ARM_MOTOR_RAW)
+    {
+        set_control->arm_j1_motor.raw_cmd_current = add_j1; // 无力模式下电流为 0（因 joint1 在无力模式下是 0）
+    }
+   else if (set_control->arm_j1_motor.arm_motor_mode == ARM_MOTOR_INIT)
+    {
+        // 闭环模式：设置目标角度，并限位（防止超出机械范围）
+        DM_joint_relative_angle_limit(&set_control->arm_j1_motor, add_j1);
+    }
+   	else if (set_control->arm_j1_motor.arm_motor_mode == ARM_MOTOR_ENCONDE)
+    {
+        // 闭环模式：设置目标角度，并限位（防止超出机械范围）
+        DM_joint_relative_angle_limit(&set_control->arm_j1_motor, add_j1);
+    }
+		else if (set_control->arm_j1_motor.arm_motor_mode == ARM_MOTOR_CONTROL)
+    {
+     
+        DM_joint_relative_angle_limit(&set_control->arm_j1_motor, add_j1);
+    }
+
+    if (set_control->arm_j2_motor.arm_motor_mode == ARM_MOTOR_RAW)
+    {
+        set_control->arm_j2_motor.raw_cmd_current = add_j2;
+    }
+		  else if (set_control->arm_j2_motor.arm_motor_mode == ARM_MOTOR_INIT)
+    {
+        DM_joint_relative_angle_limit(&set_control->arm_j2_motor, add_j2);
+    }
+    else if (set_control->arm_j2_motor.arm_motor_mode == ARM_MOTOR_ENCONDE)
+    {
+        DM_joint_relative_angle_limit(&set_control->arm_j2_motor, add_j2);
+    }
+		 else if (set_control->arm_j2_motor.arm_motor_mode == ARM_MOTOR_CONTROL)
+    {
+        DM_joint_relative_angle_limit(&set_control->arm_j2_motor, add_j2);
+    }
+
+    if (set_control->arm_j3_motor.arm_motor_mode == ARM_MOTOR_RAW)
+    {
+        set_control->arm_j3_motor.raw_cmd_current = add_j3;
+    }
+		  else if (set_control->arm_j3_motor.arm_motor_mode == ARM_MOTOR_INIT)
+    {
+        DM_joint_relative_angle_limit(&set_control->arm_j3_motor, add_j3);
+    }
+    else if (set_control->arm_j3_motor.arm_motor_mode == ARM_MOTOR_ENCONDE)
+    {
+        DM_joint_relative_angle_limit(&set_control->arm_j3_motor, add_j3);
+    }
+		else if (set_control->arm_j3_motor.arm_motor_mode == ARM_MOTOR_CONTROL)
+    {
+        DM_joint_relative_angle_limit(&set_control->arm_j3_motor, add_j3);
+    }
+    // -------------------------- Joint4：闭环固定角度 --------------------------
+    if (set_control->arm_j4_motor.arm_motor_mode == ARM_MOTOR_RAW)
+    {
+        set_control->arm_j4_motor.raw_cmd_current = add_j4;
+    }
+		  else if (set_control->arm_j4_motor.arm_motor_mode == ARM_MOTOR_INIT)
+    {
+        DM_joint_relative_angle_limit(&set_control->arm_j4_motor, add_j4);
+    }
+    else if (set_control->arm_j4_motor.arm_motor_mode == ARM_MOTOR_ENCONDE)
+    {
+        DM_joint_relative_angle_limit(&set_control->arm_j4_motor, add_j4);
+    }
+		 else if (set_control->arm_j4_motor.arm_motor_mode == ARM_MOTOR_CONTROL)
+    {
+        DM_joint_relative_angle_limit(&set_control->arm_j4_motor, add_j4);
+    }
+
+
+
+}
+
+
+static void DM_joint_relative_angle_limit(DM_Motor_t *arm_motor, fp32 joint_angle)
+{
+    if (arm_motor == NULL) return;
+
+    volatile fp32 new_target_angle = 0.0f;
+
+
+    // 关节索引：J1=0, J2=1, J3=2, J4=3
+    uint8_t idx = 0;
+    if      (arm_motor == &arm_control.arm_j2_motor) idx = 1;
+    else if (arm_motor == &arm_control.arm_j3_motor) idx = 2;
+    else if (arm_motor == &arm_control.arm_j4_motor) idx = 3;
+
+    if (arm_behaviour == ARM_CUSTOM_ANGLE)
+    {
+        // 取本关节对应的控制器读数
+        fp32 ctrl_angle = joint_angle_set.joint1_angle;
+        if      (idx == 1) ctrl_angle = joint_angle_set.joint2_angle;
+        else if (idx == 2) ctrl_angle = joint_angle_set.joint3_angle;
+        else if (idx == 3) ctrl_angle = joint_angle_set.joint4_angle;
+
+        if (custom_track_state[idx] == 0)
+        {
+            // 进档第一帧：把斜坡起点拉到当前实际位置（上一个模式可能被手掰过，
+            // 留下的 relative_angle_set 不可信），然后进入过渡期，慢速滑向旋钮位置。
+            arm_motor->relative_angle_set = arm_motor->relative_angle;
+            custom_track_state[idx] = 1;
+        }
+
+        // 目标就是旋钮的绝对读数，靠每周期限速逼近
+        new_target_angle = ctrl_angle;
+
+        if (custom_track_state[idx] == 1)
+        {
+            // 过渡期：慢速滑，靠近到 CUSTOM_ALIGN_BAND 以内就切跟随期
+            if (new_target_angle > arm_motor->relative_angle_set + CUSTOM_TARGET_SLEW_STEP)
+                new_target_angle = arm_motor->relative_angle_set + CUSTOM_TARGET_SLEW_STEP;
+            else if (new_target_angle < arm_motor->relative_angle_set - CUSTOM_TARGET_SLEW_STEP)
+                new_target_angle = arm_motor->relative_angle_set - CUSTOM_TARGET_SLEW_STEP;
+
+            if (new_target_angle > ctrl_angle - CUSTOM_ALIGN_BAND &&
+                new_target_angle < ctrl_angle + CUSTOM_ALIGN_BAND)
+                custom_track_state[idx] = 2;
+        }
+        else
+        {
+            // 跟随期：高速限速等效于直接跟，只挡读数毛刺
+            if (new_target_angle > arm_motor->relative_angle_set + CUSTOM_TARGET_SLEW_FAST)
+                new_target_angle = arm_motor->relative_angle_set + CUSTOM_TARGET_SLEW_FAST;
+            else if (new_target_angle < arm_motor->relative_angle_set - CUSTOM_TARGET_SLEW_FAST)
+                new_target_angle = arm_motor->relative_angle_set - CUSTOM_TARGET_SLEW_FAST;
+        }
+    }
+    else
+    {
+        // 其他模式（遥控器/初始）：目标角度 = 上一次目标角度 + 增量
+        new_target_angle = arm_motor->relative_angle_set + joint_angle;
+        custom_track_state[idx] = 0;    // 离开自定义模式，下次进档重新取基准
+    }
+
+
+    // 角度限位（防止超出机械范围）
+    if (new_target_angle > arm_motor->max_relative_angle)
+        new_target_angle = arm_motor->max_relative_angle;
+    else if (new_target_angle < arm_motor->min_relative_angle)
+        new_target_angle = arm_motor->min_relative_angle;
+
+    arm_motor->relative_angle_set = new_target_angle;
+}
+/**
+  * @brief          底盘测量数据更新，包括电机速度，欧拉角度，机器人速度
+  * @param[out]     gimbal_feedback_update:"gimbal_control"变量指针.
+  * @retval         none
+  */
+static void Arm_feedback_update(arm_control_t *feedback_update)
+{
+  if(feedback_update==NULL)
+	{
+	return;
+	}
+
+    //机械臂数据更新
+#if JOINT1_TURN
+    feedback_update->arm_j1_motor.relative_angle =motor_ecd_to_angle_change(feedback_update->arm_j1_motor.arm_motor_measure->pos,feedback_update->arm_j1_motor.offset_rad);
+    //printf("offset_rad=%f\n",feedback_update->arm_joint1_motor.arm_motor_measure->pos);
+#else
+    feedback_update->arm_j1_motor.relative_angle = -(feedback_update->arm_j1_motor.arm_motor_measure->pos-feedback_update->arm_j1_motor.offset_rad);
+#endif
+    feedback_update->arm_j1_motor.motor_gyro = feedback_update->arm_j1_motor.arm_motor_measure->vel;
+    if(feedback_update->arm_j1_motor.arm_motor_measure->err==0)//防止机器人掉电达妙电机失能，重新使能
+    {
+        DMM_enable_motor_mode(CAN_joint1_MOTOR_ID,MIT_MODE);
+        //printf("CAN_DM_J1_enable\n");
+    }	
+#if JOINT2_TURN
+    feedback_update->arm_j2_motor.relative_angle =motor_ecd_to_angle_change(feedback_update->arm_j2_motor.arm_motor_measure->pos,feedback_update->arm_j2_motor.offset_rad);
+    //printf("offset_rad=%f\n",feedback_update->arm_joint2_motor.arm_motor_measure->pos);
+#else
+    feedback_update->arm_j2_motor.relative_angle = -(feedback_update->arm_j2_motor.arm_motor_measure->pos-feedback_update->arm_j2_motor.offset_rad);
+#endif
+    feedback_update->arm_j2_motor.motor_gyro = feedback_update->arm_j2_motor.arm_motor_measure->vel;
+    if(feedback_update->arm_j2_motor.arm_motor_measure->err==0)//防止机器人掉电达妙电机失能，重新使能
+    {
+        DMM_enable_motor_mode(CAN_joint2_MOTOR_ID,MIT_MODE);
+        //printf("CAN_DM_J2_enable\n");
+    }	 
+#if JOINT3_TURN
+    feedback_update->arm_j3_motor.relative_angle =motor_ecd_to_angle_change(feedback_update->arm_j3_motor.arm_motor_measure->pos,feedback_update->arm_j3_motor.offset_rad);
+    //printf("offset_rad=%f\n",feedback_update->arm_joint3_motor.arm_motor_measure->pos);
+#else
+    feedback_update->arm_j3_motor.relative_angle = -motor_ecd_to_angle_change(feedback_update->arm_j3_motor.arm_motor_measure->pos,feedback_update->arm_j3_motor.offset_rad);
+#endif
+    feedback_update->arm_j3_motor.motor_gyro = feedback_update->arm_j3_motor.arm_motor_measure->vel;
+    if(feedback_update->arm_j3_motor.arm_motor_measure->err==0)//防止机器人掉电达妙电机失能，重新使能
+    {
+        DMM_enable_motor_mode(CAN_joint3_MOTOR_ID,MIT_MODE);
+        //printf("CAN_DM_J3_enable\n");
+    }	 		
+#if JOINT4_TURN
+    feedback_update->arm_j4_motor.relative_angle =motor_ecd_to_angle_change(feedback_update->arm_j4_motor.arm_motor_measure->pos,feedback_update->arm_j4_motor.offset_rad);
+    //printf("offset_rad=%f\n",feedback_update->arm_joint4_motor.arm_motor_measure->pos);
+#else
+    feedback_update->arm_j4_motor.relative_angle = -(feedback_update->arm_j4_motor.arm_motor_measure->pos-feedback_update->arm_j4_motor.offset_rad);
+#endif
+    feedback_update->arm_j4_motor.motor_gyro = feedback_update->arm_j4_motor.arm_motor_measure->vel;
+    if(feedback_update->arm_j4_motor.arm_motor_measure->err==0)//防止机器人掉电达妙电机失能，重新使能
+    {
+        DMM_enable_motor_mode(CAN_joint4_MOTOR_ID,MIT_MODE);
+        //printf("CAN_DM_J4_enable\n");
+    }	 
+
+
+
+}
+/**
+  * @brief          计算ecd与offset_ecd之间的相对角度
+  * @param[in]      ecd: 电机当前编码
+  * @param[in]      offset_ecd: 电机中值编码
+  * @retval         相对角度，单位rad
+  */
+//static fp32 motor_ecd_to_angle_change(uint16_t ecd, uint16_t offset_ecd)
+//{
+//    int32_t relative_ecd = ecd - offset_ecd;
+//    if (relative_ecd > HALF_ECD_RANGE)
+//    {
+//        relative_ecd -= ECD_RANGE;
+//    }
+//    else if (relative_ecd < -HALF_ECD_RANGE)
+//    {
+//        relative_ecd += ECD_RANGE;
+//    }
+
+//    return relative_ecd * MOTOR_ECD_TO_RAD;
+//}
+
+
+static fp32 motor_ecd_to_angle_change(fp32 pos, fp32 offset)
+{
+    return pos - offset;
+}
+
+
+/**
+  * @brief          设置机械臂控制模式，主要在'arm_behaviour_mode_set'函数中改变
+  * @param[out]     arm_set_mode:"arm_control"变量指针.
+  * @retval         none
+  */
+static void arm_set_mode(arm_control_t *arm_set_mode_set)
+{
+     if(arm_set_mode_set==NULL)
+		 {
+		 return;
+		 }
+  Arm_behaviour_mode_set(arm_set_mode_set);
+}
+
+
+/**
+  * @brief          机械臂模式改变，有些参数需要改变，例如控制电流设定值应该变成当前电流设定值
+  * @param[out]     arm_mode_change:"arm_control"变量指针.
+  * @retval         none
+  */
+static void arm_mode_change_control_transit(arm_control_t *arm_mode_change)
+{
+  if(arm_mode_change==NULL)
+	{
+	return;
+	}
+	//判断当前的模式为什么模式防止出错
+	if(arm_mode_change->arm_j1_motor.last_arm_motor_mode!=ARM_MOTOR_RAW&&arm_mode_change->arm_j1_motor.arm_motor_mode==ARM_MOTOR_RAW)
+	{
+        arm_mode_change->arm_j1_motor.raw_cmd_current = arm_mode_change->arm_j1_motor.current_set = arm_mode_change->arm_j1_motor.given_current;
+	}
+	 	else if (arm_mode_change->arm_j1_motor.last_arm_motor_mode != ARM_MOTOR_INIT && arm_mode_change->arm_j1_motor.arm_motor_mode == ARM_MOTOR_INIT)
+    {
+        arm_mode_change->arm_j1_motor.relative_angle_set = arm_mode_change->arm_j1_motor.relative_angle;
+    }
+	else if (arm_mode_change->arm_j1_motor.last_arm_motor_mode != ARM_MOTOR_ENCONDE && arm_mode_change->arm_j1_motor.arm_motor_mode == ARM_MOTOR_ENCONDE)
+    {
+        arm_mode_change->arm_j1_motor.relative_angle_set = arm_mode_change->arm_j1_motor.relative_angle;
+    }
+    arm_mode_change->arm_j1_motor.last_arm_motor_mode = arm_mode_change->arm_j1_motor.arm_motor_mode;
+
+			//判断当前的模式为什么模式防止出错
+	if(arm_mode_change->arm_j2_motor.last_arm_motor_mode!=ARM_MOTOR_RAW&&arm_mode_change->arm_j2_motor. arm_motor_mode==ARM_MOTOR_RAW)
+	{
+        arm_mode_change->arm_j2_motor.raw_cmd_current = arm_mode_change->arm_j2_motor.current_set = arm_mode_change->arm_j2_motor.given_current;
+	}
+	 else if (arm_mode_change->arm_j2_motor.last_arm_motor_mode != ARM_MOTOR_INIT && arm_mode_change->arm_j2_motor.arm_motor_mode == ARM_MOTOR_INIT)
+    {
+        arm_mode_change->arm_j2_motor.relative_angle_set = arm_mode_change->arm_j2_motor.relative_angle;
+    }
+	else if (arm_mode_change->arm_j2_motor.last_arm_motor_mode != ARM_MOTOR_ENCONDE && arm_mode_change->arm_j2_motor.arm_motor_mode == ARM_MOTOR_ENCONDE)
+    {
+        arm_mode_change->arm_j2_motor.relative_angle_set = arm_mode_change->arm_j2_motor.relative_angle;
+    }
+		
+    arm_mode_change->arm_j2_motor.last_arm_motor_mode = arm_mode_change->arm_j2_motor.arm_motor_mode;
+
+			//判断当前的模式为什么模式防止出错
+	if(arm_mode_change->arm_j3_motor.last_arm_motor_mode!=ARM_MOTOR_RAW&&arm_mode_change->arm_j3_motor.arm_motor_mode==ARM_MOTOR_RAW)
+	{
+        arm_mode_change->arm_j3_motor.raw_cmd_current = arm_mode_change->arm_j3_motor.current_set = arm_mode_change->arm_j3_motor.given_current;
+	}
+	else if (arm_mode_change->arm_j3_motor.last_arm_motor_mode != ARM_MOTOR_INIT && arm_mode_change->arm_j3_motor.arm_motor_mode == ARM_MOTOR_INIT)
+    {
+        arm_mode_change->arm_j3_motor.relative_angle_set = arm_mode_change->arm_j3_motor.relative_angle;
+    } 
+	else if (arm_mode_change->arm_j3_motor.last_arm_motor_mode != ARM_MOTOR_ENCONDE && arm_mode_change->arm_j3_motor.arm_motor_mode == ARM_MOTOR_ENCONDE)
+    {
+        arm_mode_change->arm_j3_motor.relative_angle_set = arm_mode_change->arm_j3_motor.relative_angle;
+    }
+    arm_mode_change->arm_j3_motor.last_arm_motor_mode = arm_mode_change->arm_j3_motor.arm_motor_mode;
+
+			//判断当前的模式为什么模式防止出错
+	if(arm_mode_change->arm_j4_motor.last_arm_motor_mode!=ARM_MOTOR_RAW&&arm_mode_change->arm_j4_motor.arm_motor_mode==ARM_MOTOR_RAW)
+	{
+        arm_mode_change->arm_j4_motor.raw_cmd_current = arm_mode_change->arm_j4_motor.current_set = arm_mode_change->arm_j4_motor.given_current;
+	}
+	else if (arm_mode_change->arm_j4_motor.last_arm_motor_mode != ARM_MOTOR_INIT && arm_mode_change->arm_j4_motor.arm_motor_mode == ARM_MOTOR_INIT)
+    {
+        arm_mode_change->arm_j4_motor.relative_angle_set = arm_mode_change->arm_j4_motor.relative_angle;
+    } 
+	else if (arm_mode_change->arm_j4_motor.last_arm_motor_mode != ARM_MOTOR_ENCONDE && arm_mode_change->arm_j4_motor.arm_motor_mode == ARM_MOTOR_ENCONDE)
+    {
+        arm_mode_change->arm_j4_motor.relative_angle_set = arm_mode_change->arm_j4_motor.relative_angle;
+    }
+    arm_mode_change->arm_j4_motor.last_arm_motor_mode = arm_mode_change->arm_j4_motor.arm_motor_mode;
+		
+}
+
+

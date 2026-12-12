@@ -1,0 +1,45 @@
+{
+    // ============================================================
+    // 本工程全部源文件为 GBK(ANSI) 编码：
+    //   1. Keil MDK + ARMCC5 的中文 Windows 环境默认按 ANSI 读取源文件；
+    //   2. application/UI_task.c 里的中文字符串会原样按字节发给裁判系统 UI，
+    //      必须保持 GBK，否则机器人屏幕上会显示乱码。
+    // 因此不要改成 utf-8。
+    // ============================================================
+    "files.encoding": "gbk",
+    "files.autoGuessEncoding": false,
+
+    // ============================================================
+    // 排除不参与 Keil 编译的孤儿文件（见 C_Cpp.files.exclude 说明）。
+    // 这些文件不在 MDK-ARM/can.uvprojx 里，其中 4 个还引用了工程中不存在的
+    // 头文件或有语法错误，会在 Problems 面板里刷屏。
+    // 以后要把某个文件加进工程时，把对应那行删掉即可。
+    // ============================================================
+    "C_Cpp.exclusionPolicy": "checkFilesAndFolders",
+    "C_Cpp.files.exclude": {
+        "**/.vscode": true,
+        "**/.vs": true,
+
+        // 旧版本文件，已被 jiazhua_State.c 取代（且用的是旧 API）
+        "**/application/JIA_zhua.c": true,
+
+        // 引用了工程中不存在的 bsp_delay.h（本工程对应头文件叫 delay.h）
+        "**/components/devices/BMI088Middleware.c": true,
+        "**/components/devices/ist8310driver_middleware.c": true,
+
+        // ADRC.h 里有全角分号 `float Ff；`，一旦加入工程会编译失败
+        "**/components/controller/ADRC.c": true,
+
+        // 其余未加入工程的文件
+        "**/application/Angle_to_Rad.c": true,
+        "**/application/Botton.c": true,
+        "**/application/DM4310.c": true,
+        "**/application/refree.c": true,
+        "**/components/algorithm/AHRS_middleware.c": true,
+        "**/components/devices/BMI088driver.c": true,
+        "**/components/devices/ist8310driver.c": true,
+        "**/components/support/CRC8_CRC16.c": true,
+        "**/components/support/fifo.c": true,
+        "**/components/support/mem_mang4.c": true
+    }
+}

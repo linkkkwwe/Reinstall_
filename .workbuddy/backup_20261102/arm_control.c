@@ -1,0 +1,161 @@
+#include "arm_control.h"
+#include "main.h"
+#include "bsp_rc_arm.h"
+#include "remote_control.h"
+#include "bsp_usart.h"
+#include "string.h"
+#include "Calc_CRC.h"
+
+
+extern UART_HandleTypeDef huart1;
+extern DMA_HandleTypeDef hdma_usart1_rx; 
+
+ARM_ctrl_t arm_ctrl;
+
+// 双缓冲区接收（长度保持原有配置）
+static uint8_t arm_rx_buf[2][ARM_RX_BUF_NUM];
+
+static void arm_to_usart1(uint8_t *sbus);
+static void arm_to_rc(volatile const uint8_t *arm_buf, ARM_ctrl_t *arm_ctrl);
+
+void arm_control_init(void)
+{
+    Arm_rc_init(arm_rx_buf[0], arm_rx_buf[1], ARM_RX_BUF_NUM);
+}
+
+// 获取控制数据指针
+const ARM_ctrl_t *get_arm_control_point(void)
+{
+    return &arm_ctrl;
+}
+
+//// 串口1中断服务函数
+//void USART1_IRQHandler(void)
+//{
+//	  //HAL_UART_IRQHandler(&huart1);
+
+//    if(huart1.Instance->SR & UART_FLAG_RXNE) // 接收到单个字节
+//    {
+//        __HAL_UART_CLEAR_PEFLAG(&huart1); // 清除奇偶校验错误标志
+//    }
+//    else if(USART1->SR & UART_FLAG_IDLE) // 空闲帧中断
+//    {
+//        static uint16_t this_time_rx_len = 0;
+
+//        __HAL_UART_CLEAR_PEFLAG(&huart1); // 清除标志
+
+//        // 判断当前使用的DMA缓冲区（双缓冲切换）
+//        if ((hdma_usart1_rx.Instance->CR & DMA_SxCR_CT) == RESET)
+//        {
+//            /* 当前使用缓冲区0 */
+//            __HAL_DMA_DISABLE(&hdma_usart1_rx); // 失能DMA
+//            // 计算接收长度 = 设定长度 - 剩余长度
+//            this_time_rx_len = ARM_RX_BUF_NUM - hdma_usart1_rx.Instance->NDTR;
+//            hdma_usart1_rx.Instance->NDTR = ARM_RX_BUF_NUM; // 重置接收长度
+//            hdma_usart1_rx.Instance->CR |= DMA_SxCR_CT; // 切换到缓冲区1
+//            __HAL_DMA_ENABLE(&hdma_usart1_rx); // 使能DMA
+
+//            // 帧长度校验通过则解析数据
+//            if(this_time_rx_len == ARM_FRAME_TOTAL_LENGTH)
+//            {
+//                arm_to_rc(arm_rx_buf[0], &arm_ctrl);
+//            }
+//        }
+//        else
+//        {
+//            /* 当前使用缓冲区1 */
+//            __HAL_DMA_DISABLE(&hdma_usart1_rx); // 失能DMA
+//            this_time_rx_len = ARM_RX_BUF_NUM - hdma_usart1_rx.Instance->NDTR; // 计算长度
+//            hdma_usart1_rx.Instance->NDTR = ARM_RX_BUF_NUM; // 重置长度
+//            hdma_usart1_rx.Instance->CR &= ~(DMA_SxCR_CT); // 切换到缓冲区0
+//            __HAL_DMA_ENABLE(&hdma_usart1_rx); // 使能DMA
+
+//            // 帧长度校验通过则解析数据
+//            if(this_time_rx_len == ARM_FRAME_TOTAL_LENGTH)
+//            {
+//                arm_to_rc(arm_rx_buf[1], &arm_ctrl);
+//              //arm_to_usart1(arm_rx_buf[1]);
+//            }
+//        }
+//    }
+//}
+
+/**
+  * @brief          通过USART1发送ARM数据
+  * @param[in]      arm_data: ARM接收数据, 39字节
+  * @retval         none
+  */
+static void arm_to_usart1(uint8_t *arm_data)
+{
+    static uint8_t usart_tx_buf[39]; 
+    static uint8_t i = 0;
+
+    usart_tx_buf[0] = 0xA5; 
+    memcpy(usart_tx_buf + 1, arm_data, 38); 
+
+    
+    for(i = 0, usart_tx_buf[38] = 0; i < 38; i++)
+    {
+        usart_tx_buf[38] += usart_tx_buf[i];
+    }
+
+    usart1_tx_dma_enable(usart_tx_buf, 39); 
+}
+
+/**
+  * @brief          ARM数据解析（保持原有校验和解析逻辑）
+  * @param[in]      arm_buf: 接收缓冲区数据
+  * @param[out]     arm_ctrl: 解析后控制数据
+  * @retval         none
+  */
+static void arm_to_rc(volatile const uint8_t *arm_buf, ARM_ctrl_t *arm_ctrl)
+{
+    if (arm_buf == NULL || arm_ctrl == NULL)
+    {
+        return;
+    }
+
+   // 1. 帧头校验（0xA5）
+    if (arm_buf[0] != 0xA5)
+    {
+        return;
+    }
+
+    // 2. 帧头CRC8校验（前5字节）
+    uint8_t crc8_calc = Verify_CRC8_Check_Sum((uint8_t*)&arm_buf[0], 5);
+    if (crc8_calc != 1)
+    {
+        return;
+    }
+
+    // 3. 命令码校验（0x0302，大端格式）
+    uint16_t cmd_id = (arm_buf[6] << 8) | arm_buf[5];
+    if (cmd_id != CONTROLLER_CMD_ID)
+    {
+        return;
+    }
+
+    // 4. 整包CRC16校验（0~38字节）
+    uint8_t crc16_result = Verify_CRC16_Check_Sum((uint8_t*)&arm_buf[0], ARM_FRAME_TOTAL_LENGTH);
+    if (crc16_result != 1)
+    {
+        return;
+    }
+
+    // 数据提取（保持原有逻辑）
+    uint16_t rc_arm_data[8];
+    rc_arm_data[0] = (arm_buf[7] << 8)  | arm_buf[8];
+    rc_arm_data[1] = (arm_buf[9] << 8)  | arm_buf[10];
+    rc_arm_data[2] = (arm_buf[11] << 8) | arm_buf[12];
+    rc_arm_data[3] = (arm_buf[13] << 8) | arm_buf[14];
+		rc_arm_data[4] = (arm_buf[15] << 8) | arm_buf[16];
+    rc_arm_data[5] = (arm_buf[17] << 8) | arm_buf[18];
+		
+    arm_ctrl->joint_data.joint1_ecd = rc_arm_data[0];
+		arm_ctrl->joint_data.joint2_ecd = rc_arm_data[1];
+		arm_ctrl->joint_data.joint3_ecd = rc_arm_data[2];
+		arm_ctrl->joint_data.joint4_ecd = rc_arm_data[3];
+		arm_ctrl->joint_data.JIAzhuan_state=rc_arm_data[4];
+		arm_ctrl->joint_data.arm_reset  =rc_arm_data[5];
+}
+

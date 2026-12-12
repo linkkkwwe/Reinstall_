@@ -1,0 +1,19 @@
+seq=EF crc8 calc=D5 rx=D5 OK  crc16 calc=0C66 rx_le=0C66 rx_be=660C OK
+seq=F0 crc8 calc=09 rx=09 OK  crc16 calc=8499 rx_le=8499 rx_be=9984 OK
+seq=F1 crc8 calc=57 rx=57 OK  crc16 calc=F081 rx_le=F081 rx_be=81F0 OK
+seq=F2 crc8 calc=B5 rx=B5 OK  crc16 calc=6CA9 rx_le=6CA9 rx_be=A96C OK
+seq=F3 crc8 calc=EB rx=EB OK  crc16 calc=18B1 rx_le=18B1 rx_be=B118 OK
+seq=F4 crc8 calc=68 rx=68 OK  crc16 calc=5EA7 rx_le=5EA7 rx_be=A75E OK
+seq=F5 crc8 calc=36 rx=36 OK  crc16 calc=2ABF rx_le=2ABF rx_be=BF2A OK
+seq=F6 crc8 calc=D4 rx=D4 OK  crc16 calc=B2EC rx_le=B2EC rx_be=ECB2 OK
+seq=F7 crc8 calc=8A rx=8A OK  crc16 calc=C6F4 rx_le=C6F4 rx_be=F4C6 OK
+seq=F8 crc8 calc=CB rx=CB OK  crc16 calc=38F4 rx_le=38F4 rx_be=F438 OK
+seq=FA crc8 calc=77 rx=77 OK  crc16 calc=D4BF rx_le=D4BF rx_be=BFD4 OK
+--- 数据段 (bytes7..36) ---
+j1_ecd: raw=65380 signed=-156 angle=-0.2393 rad
+j2_ecd: raw=0 signed=0 angle=+0.0000 rad
+j3_ecd: raw=63936 signed=-1600 angle=-2.4544 rad
+j4_ecd: raw=393 signed=393 angle=+0.6029 rad
+key: 0
+reset: 0
+crc8 OK 11/11  crc16 OK 11/11

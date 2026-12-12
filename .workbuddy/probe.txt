@@ -1,0 +1,16 @@
+1|r1| #include "DMMotor.h"
+2|r1| #include "main.h"
+3|r1| #include "bsp_can.h"
+4|r1| #include "dm_motor_drv.h"  // 包含float_to_uint/uint_to_float函数
+5|r1| #include "can_buffer.h"
+6|r0| // -------------------------- 核心：电机参数表（2026-11-24 按实际装机改写） --------------------------
+7|r0| // 实际装机：J1(0x01)=DM-J4340、J4(0x04)=DM-J4340（±4π 多圈关节，减速比40，峰值27Nm）
+8|r0| //           J2(0x02)=DM-J4310、J3(0x03)=DM-J4310、夹爪(0x05)=DM-J4310
+9|r0| // [!] 槽位名（DM4310_ID/DM6220_ID/...）沿用旧宏名，只按 CAN ID 索引，勿改名勿删行。
+10|r0| // [!] P/V/T 量程必须与每颗电机寄存器 0x15(PMAX)/0x16(VMAX)/0x17(TMAX) 一字不差，
+11|r0| //     用达妙调试助手逐颗 Read Param 核对，不一致就改寄存器或改这张表。
+12|r0| //     4340 出厂默认常见 P±12.5/V±45/T±27；4310 为 P±12.5/V±30/T±10。
+13|r0| // [!] 4340 若要跑满 ±4π(约12.57rad)，默认 PMAX=12.5 差 0.07rad 表示不了——
+14|r0| //     需把 J1/J4 两颗电机的 PMAX 寄存器与下面 P_MAX 同时改成 13.0f。
+15|r0| const DMMotor_Params_t dmmotor_params_table[] = {
+CRLF=80 LF=151
