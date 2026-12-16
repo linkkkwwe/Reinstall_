@@ -96,8 +96,54 @@ Joint_angle joint_angle_set;
 static uint8_t custom_track_state[4] = {0, 0, 0, 0};
 // 离线保持标志：1=已把目标定格在断线处（防止每周期跟实际位置导致失力下垂）
 static uint8_t custom_hold_latched[4] = {0, 0, 0, 0};
-// 过渡期速率：0.01 rad/2ms ≈ 5 rad/s，1.6 rad 的进档差值约 0.32 s 滑完。
-// 嫌进档滑得太慢就调大，想更缓就调小。
+
+/* 只供 Keil Watch 观察，arm_follow_diag[0..3] 对应 J1..J4。
+   reason 记录本周期的主手目标处理分支，不代表电机已执行。
+   同一原因连续出现只计一次，切档不清零。gap 保留最近一次有效计算值。 */
+typedef enum
+{
+    FOLLOW_OTHER_MODE = 0,  // 当前不在主手档
+    FOLLOW_OFFLINE,         // 尚未收到主手帧，或已超时
+    FOLLOW_J3_FEEDBACK,     // J3 反馈检查未通过
+    FOLLOW_ALIGN,           // 实际进入了对齐等待分支
+    FOLLOW_NO_KP,           // 电机状态为 0，控制档位置增益为 0
+    FOLLOW_RAMP,            // 过渡步进
+    FOLLOW_TRACK,           // 跟随步进
+    FOLLOW_LIMIT_LOW,       // 本周期目标被截到下限
+    FOLLOW_LIMIT_HIGH       // 本周期目标被截到上限
+} arm_follow_reason_t;
+
+typedef struct
+{
+    arm_follow_reason_t reason;
+    uint32_t align_count;
+    uint32_t offline_count;  // 含上电未收到主手帧时的首次等待
+    uint32_t limit_count;
+    fp32 gap;                // 主手角 - 实臂相对角，rad
+    fp32 last_align_gap;     // 最近一次开始等待对齐时的差值
+} arm_follow_diag_t;
+
+volatile arm_follow_diag_t arm_follow_diag[4];
+
+static void arm_follow_note(uint8_t idx, arm_follow_reason_t reason)
+{
+    volatile arm_follow_diag_t *diag = &arm_follow_diag[idx];
+    if (diag->reason == reason) return;
+
+    if (reason == FOLLOW_ALIGN)
+    {
+        diag->last_align_gap = diag->gap;
+        ++diag->align_count;
+    }
+    else if (reason == FOLLOW_OFFLINE)
+        ++diag->offline_count;
+    else if (reason == FOLLOW_LIMIT_LOW || reason == FOLLOW_LIMIT_HIGH)
+        ++diag->limit_count;
+
+    diag->reason = reason;
+}
+
+// 过渡期目标每 2 ms 最多走 0.001 rad，约 0.5 rad/s。
 #define CUSTOM_TARGET_SLEW_STEP  0.001f
 // 跟随期速率：0.05 rad/2ms = 25 rad/s，人手拧旋钮永远碰不到这个上限，
 // 所以跟随期等效于"直接跟"；但仍保留限速，万一串口毛刺让读数瞬移，
@@ -140,7 +186,7 @@ static void arm_gravity_comp(fp32 *t1, fp32 *t2, fp32 *t3, fp32 *t4)
 void arm_task(void const *pvParameters)
 {
   	TickType_t xLastWakeTime;
-    const TickType_t xFrequency = 2; // 1ms周期
+    const TickType_t xFrequency = 2; // 本工程 1000 Hz，周期 2 ms
     //wait a time 等待电机初始化
     vTaskDelay(Arm_INIT_time);
 	
@@ -261,6 +307,7 @@ static void get_arm_control_data(arm_control_t *get_data) {
         fp32 ecd = (fp32)raw_ecd[i];
         if (i == 3) ecd -= (fp32)ARM_HAND4_ZERO;   // J4 减主手出厂零位
         joint_rad[i] = ecd * MOTOR_ECD_TO_RAD * joint_dir[i];
+        if (i == 0) joint_rad[0] *= ARM_J1_BELT_RATIO;  // J1 腰带传动：臂角 = 主手腰角 × 2.2767
         joint_multi_circle[i].total_angle = joint_rad[i];  // 保留供 Watch 观察
     }
 
@@ -336,9 +383,8 @@ static void arm_init(arm_control_t *init)
 void arm_offset_init(arm_control_t *init)
 {
 	
-	  //上电记录输出轴位置作为电机偏移
-	  //fp32 joint1_init_rad=-0.0036239624;
-    init->arm_j1_motor.offset_rad = -0.0036239624;
+    // 固定标定零点，实臂反馈和发送目标共用同一偏移。
+    init->arm_j1_motor.offset_rad = JOINT1_ZERO_RAD;
     init->arm_j1_motor.min_relative_angle = JOINT1_MIN_RAD + ARM_MARGIN_RAD;
     init->arm_j1_motor.max_relative_angle = JOINT1_MAX_RAD - ARM_MARGIN_RAD;
 //    fp32 joint2_init_rad=0.0f;
@@ -520,6 +566,11 @@ static void arm_set_control(arm_control_t *set_control)
     fp32 add_j4 = 0.0f;
 	  
     Arm_behaviour_control_set(&add_j1, &add_j2,&add_j3,&add_j4 ,set_control);
+    if (arm_behaviour != ARM_CUSTOM_ANGLE)
+    {
+        for (uint8_t i = 0; i < 4U; ++i)
+            arm_follow_note(i, FOLLOW_OTHER_MODE);
+    }
 
     // -------------------------- Joint1：根据模式设置目标 --------------------------
     if (set_control->arm_j1_motor.arm_motor_mode == ARM_MOTOR_RAW)
@@ -603,6 +654,7 @@ static void DM_joint_relative_angle_limit(DM_Motor_t *arm_motor, fp32 joint_angl
     if (arm_motor == NULL) return;
 
     volatile fp32 new_target_angle = 0.0f;
+    arm_follow_reason_t reason = FOLLOW_OTHER_MODE;
 
 
     // 关节索引：J1=0, J2=1, J3=2, J4=3
@@ -611,10 +663,11 @@ static void DM_joint_relative_angle_limit(DM_Motor_t *arm_motor, fp32 joint_angl
     else if (arm_motor == &arm_control.arm_j3_motor) idx = 2;
     else if (arm_motor == &arm_control.arm_j4_motor) idx = 3;
 
-    /* 自定义控制器离线（超过 200ms 没收到 0x0302 帧）时不追随目标：
+    /* 自定义控制器离线（超时见 ARM_CTRL_TIMEOUT_MS）时不追随目标：
        保持当前位姿，避免目标恒为 0 时机械臂自己跑向零点、撞上行程端。 */
     if (arm_behaviour == ARM_CUSTOM_ANGLE && !arm_ctrl_is_online())
     {
+        arm_follow_note(idx, FOLLOW_OFFLINE);
         /* 反馈没就绪时先什么都不做（kp 那边已经压成 0） */
         if (arm_motor->arm_motor_measure->err == 0U)
         {
@@ -640,6 +693,8 @@ static void DM_joint_relative_angle_limit(DM_Motor_t *arm_motor, fp32 joint_angl
         {
             needs_rebase = 1U;
             custom_track_state[idx] = 0U;
+            if (arm_behaviour == ARM_CUSTOM_ANGLE)
+                arm_follow_note(idx, FOLLOW_J3_FEEDBACK);
             return;
         }
         if (needs_rebase)
@@ -658,13 +713,14 @@ static void DM_joint_relative_angle_limit(DM_Motor_t *arm_motor, fp32 joint_angl
         else if (idx == 2) ctrl_angle = joint_angle_set.joint3_angle;
         else if (idx == 3) ctrl_angle = joint_angle_set.joint4_angle;
 
-        /* 姿态对齐门禁：主手零位必须与臂标定零点对齐才允许进档跟随。
-           只在进档那一帧判定，追上后的正常跟随期完全不干预，不影响正常使用。 */
+        arm_follow_diag[idx].gap = ctrl_angle - arm_motor->relative_angle;
+        /* 进档前每周期检查，直到对齐。进入过渡或跟随阶段后不重复检查。 */
         if (custom_track_state[idx] == 0 &&
             arm_motor->arm_motor_measure->err != 0 &&
             fabsf(ctrl_angle - arm_motor->relative_angle) > ARM_ALIGN_GAP_RAD)
         {
             arm_motor->relative_angle_set = arm_motor->relative_angle;  // 原地保持，不追
+            arm_follow_note(idx, FOLLOW_ALIGN);
             return;
         }
 
@@ -678,6 +734,7 @@ static void DM_joint_relative_angle_limit(DM_Motor_t *arm_motor, fp32 joint_angl
 
         // 目标就是旋钮的绝对读数，靠每周期限速逼近
         new_target_angle = ctrl_angle;
+        reason = (custom_track_state[idx] == 1U) ? FOLLOW_RAMP : FOLLOW_TRACK;
 
         if (custom_track_state[idx] == 1)
         {
@@ -710,11 +767,23 @@ static void DM_joint_relative_angle_limit(DM_Motor_t *arm_motor, fp32 joint_angl
 
     // 角度限位（防止超出机械范围）
     if (new_target_angle > arm_motor->max_relative_angle)
+    {
         new_target_angle = arm_motor->max_relative_angle;
+        reason = FOLLOW_LIMIT_HIGH;
+    }
     else if (new_target_angle < arm_motor->min_relative_angle)
+    {
         new_target_angle = arm_motor->min_relative_angle;
+        reason = FOLLOW_LIMIT_LOW;
+    }
 
     arm_motor->relative_angle_set = new_target_angle;
+    if (arm_behaviour == ARM_CUSTOM_ANGLE)
+    {
+        if (arm_motor->arm_motor_measure->err == 0U)
+            reason = FOLLOW_NO_KP;
+        arm_follow_note(idx, reason);
+    }
 }
 /**
   * @brief          底盘测量数据更新，包括电机速度，欧拉角度，机器人速度

@@ -33,8 +33,13 @@ extern arm_control_t arm_control;
 #define motor_time 600
 
 //*自定义控制器宏定义*//
-#define JOINT1_MAX_RAD   7.49656677f  // 2026-12-15 实测机械端点（正端）
-#define JOINT1_MIN_RAD  (-10.352293f)  // 2026-12-15 实测机械端点（负端）
+/* J1 底座可向两侧回转。保留原零点，先把 12-15 实测 pos 两端换到相对角。
+   JOINT1_TURN = 1，实际余量由 arm_offset_init 在两端各内缩一次。 */
+#define JOINT1_POS_MAX_RAD   7.49656677f
+#define JOINT1_POS_MIN_RAD  (-10.352293f)
+#define JOINT1_ZERO_RAD     (-0.0036239624f)
+#define JOINT1_MAX_RAD       (JOINT1_POS_MAX_RAD - JOINT1_ZERO_RAD)
+#define JOINT1_MIN_RAD       (JOINT1_POS_MIN_RAD - JOINT1_ZERO_RAD)
 
 /* J2（2026-12-16）：以下两个端点是电机反馈 pos，单位 rad。
    主手第二路已在发送端扣除零点。实臂以较大 pos 端为零，向另一端运动时相对角减小。
@@ -55,7 +60,8 @@ extern arm_control_t arm_control;
 #define ARM_MARGIN_RAD   0.040f   // 软限位内缩余量
 #define ARM_MARGIN_J23_RAD 0.040f   // arm_offset_init 只内缩一次，J2 零点指令停在端点内 0.04 rad
 #define ARM_HAND4_ZERO   2350      // 主手第三路(joint3_ecd)对应 J4 的出厂零位计数
-#define ARM_ALIGN_GAP_RAD 11.0f    // 进档时主手角与实臂角允许的最大偏差(rad)，2026-12-16 放大到覆盖全部四关节任意上电位置
+#define ARM_J1_BELT_RATIO 2.2767f   // J1 腰带传动比：臂 J1 目标角 = 主手腰角 × 该系数
+#define ARM_ALIGN_GAP_RAD 11.0f    // 进档前比较主手角与实臂相对角，二者均保留圈数，单位 rad
 
 #ifndef CLAMP  //判断是否超出最大值最小值，限幅
 #define CLAMP(value, min, max) \

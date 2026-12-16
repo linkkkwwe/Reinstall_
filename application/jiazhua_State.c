@@ -6,10 +6,10 @@
 extern arm_control_t arm_control;
 
 uint8_t gripper_state = JIAZHUA_INIT;
-volatile fp32 open_angle = -0.82f, close_angle = -1.77f, init_angle = -1.93f;
+volatile fp32 open_angle = -0.82f, close_angle = -1.95754147f, init_angle = -1.95754147f;
 
 /* 夹爪机械行程（实测）：全闭 -1.93 ~ 全开 -0.82，目标超出就截断，防止填错值顶死限位 */
-#define GRIPPER_MIN_ANGLE   (-1.93f)     /* 实测全闭 */
+#define GRIPPER_MIN_ANGLE   ( -1.95754147f)     /* 实测全闭 */
 #define GRIPPER_MAX_ANGLE   (-0.82f)     /* 实测全开 */
 
 static void jiazhua_choose(volatile fp32 *add_angle);
