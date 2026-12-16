@@ -62,7 +62,7 @@ CAN RX 中断 → 环形缓冲 → CAN_RxBuf_Process 解析 → Arm_feedback_upd
 **无遥控器掉线保护**：断电后 rc_ctrl 冻结在最后一帧，机械臂会按最后摇杆值继续累加 → 关机前必须先拨回中位。
 
 ## 已知可疑点
-- Arm_task.c get_arm_control_data 里 raw_ecd 映射错位：joint1←joint4_ecd、joint3←joint1_ecd、joint4←joint3_ecd
+- ~~Arm_task.c get_arm_control_data 里 raw_ecd 映射错位~~ → **2026-12-16 已澄清不是错位，勿再当 bug 改**：主手端 `D:\mxproject\DMA_CAN\Core\Application\CAN_receive.h:60-65` 明确「主手实际装机：关节1=肘、关节2=肩、关节3=腕、关节4=腰」，`Usart_Send.c` 按 CAN ID 顺序发 ecd1~4=肘/肩/腕/腰；车端 `arm_control.c` 把它们命名为 `joint1_ecd..joint4_ecd`（名字指主手槽位，不是机械臂 J1~J4）。因此 `raw_ecd={joint4_ecd,joint2_ecd,joint1_ecd,joint3_ecd}` 恰好重排成 腰/肩/肘/腕 = J1/J2/J3/J4，四路一一对应、完全正确。刻度也配套：主手 `ecd=(pos-Zero_angle)*4096/2π`，车端 `joint_rad=ecd*(2π/4096)*DIR`，互逆，不需要参考副本老版的 `*4.0f`。
 - main.c 里 arm_control_init() 被注释，自定义控制器（USART1 39字节 0x0302 协议）实际未启用；USART1 已被遥控器+裁判系统占用
 - Arm_custom_control() 是空函数（全 0），ARM_CUSTOM_ANGLE 模式目前不会动
 - ~~remote_control.c 里 rc->rc.s[1] 硬编码为 0~~ → **已确认不是 bug**：VT03 协议只有一个挡位开关 mode_sw（C=0/N=1/S=2），本来就没有第二拨杆。但 RC_SW_UP=1/MID=3/DOWN=2（remote_control.h:23-25）是大疆步兵旧值，与 VT03 的 0/1/2 对不上，目前无人使用不发作
@@ -74,3 +74,24 @@ CAN RX 中断 → 环形缓冲 → CAN_RxBuf_Process 解析 → Arm_feedback_upd
 - Arm_task.c:674 J3 的 #else 分支写成 -motor_ecd_to_angle_change(...)，而 J1/J2/J4 的 #else 分支写 -(pos-offset)，四处不一致。**但按 TURN 宏（Arm_task.h:17-20，J1/J2/J4=1、J3=0）编译后：J1/J2/J4 走 `#if` 分支调用该函数，J3 走 `#else` 带负号调用 → 四个关节实际全都在调用这个坏函数**；那些 `-(pos-offset)` 写法在未命中的分支里全是死代码。后果：叠加 704 行 uint16 形参 bug 后四路 relative_angle 全坏——J1/J2/J4 的 pos/offset 都是 <1 或负数，截断后全为 0 → 恒 0；J3 的 offset=3.1004 是唯一 >1 的正数 → 截断成 3 → 得到恒定非零垃圾值（≈±0.00116）。
 - DM_joint_relative_angle_control 里 current_set = ±relative_angle_set（按 JOINTx_TURN 取号），最终 given_current 直接作为 DMM_mit_ctrl 的目标位置发给电机。
 - JIA_zhua.c 与 jiazhua_State.c 都定义 joint_task，只有后者在工程里
+
+## 2026-12-16 当前实物配置更新（以此为准，不删改上文 VT03 时代的记录）
+- 用户确认当前用的是 **DR16/DT7 走 DBUS(USART3)**，不是 VT03。上文 46 行"遥控器型号：VT03 / VT13（非 DT7+DR16）"与 28/54/60/68 行以 VT03 为前提的描述属早期状态。
+- remote_control.c 是 **UTF-8** 编码（按 GBK 读中文会乱码）。:163 注释"实机核对"确认 **s[0]=左拨杆(bit6-7)、s[1]=右拨杆(bit4-5)**；DBUS 值 1/3/2 = 上/中/下，与 RC_SW_UP/MID/DOWN 完全配套。
+- 模式切换：右拨杆上→ARM_CUSTOM_ANGLE(自定义控制器)、下→ARM_ZERO_FORCE；左拨杆上→ARM_RELATIVE_ANGLE、下→ARM_INIT_ANGLE；中位不命中保持上次；按键 B/R/X/Z 优先级最高（需 RoboMaster Client 转发键鼠），DBUS 下 custom_l/custom_r 恒 0。
+- **DBUS(USART3) 与主手(USART1, 39B 0xA5+0x0302) 是两个独立串口，可同时接**：主手写 arm_ctrl 不写 rc_ctrl，不冲突；USART1 上不能同时插 VT03。
+
+## 2026-12-16 限位刻度口径（重要，反复踩过的坑）
+- JOINTx_MIN/MAX_RAD 与 CLAMP(:712-715) 用的是 relative_angle 刻度，**不是电机 pos 刻度**。无力档读限位必须看 .relative_angle，若读的是 .arm_motor_measure->pos 要先换算：J1/J2/J4 = pos - offset_rad；J3 因 JOINT3_TURN=0 = offset_rad - pos（镜像）。offset_rad 见 arm_offset_init(Arm_task.c:341/346/350/354)。
+- 09:28 曾把 pos 读数直接写进限位宏，导致 J3 生效区间全负、零点 0 在区间外，CLAMP 每周期把目标夹到端点 → "一改限位 J3 就控不了/大力卡住"。09:39 按正确刻度改回（J2 [-1.467537,2.113756]、J3 [-0.106432,4.627298]），两区间含 0。
+- 诊断口诀："限位一改就控不了/反方向冲" 先查区间是否含 0（主手零位读数≈0），再查刻度口径；给余量、翻 DIR、加主手平移宏都治不了这个。J3 零位天然离机械负端只有 ≈0.106 rad，余量别超过 0.04 太多。
+
+## 2026-12-16 CUSTOM 档绝对式稳态关系与 J2 方向（数值已验证）
+- 稳态：电机 pos = ctrl_angle + offset_rad，其中 ctrl_angle = 主手对应 ecd × (2π/4096) × JOINTx_DIR(Arm_task.c:263)，offset_rad 见 arm_offset_init(:341/346/350/354)。CUSTOM 跟随期 new_target_angle = joint_angle_set.jointX_angle(:680)。据此可由"臂自动停在哪"反推主手中位编码器计数：实测 pos 0.179102898 → ctrl=-0.125886917 → DIR=-1 时 joint2_ecd≈82，正向算回 0.179203390，差 0.0001 rad。
+- 主手中位 ecd 不是 0 而是有小零位偏置(J2≈82 计数)，故绝对式上电必然把臂拉到一个固定姿态，属设计行为；"自动走到某位置"不是失控。
+- JOINT2_DIR 正确值 = +1(与"原先不接遥控器时正常"那版一致)。符号效应只有在门禁放行(ARM_ALIGN_GAP_RAD 11.0f)、心跳稳定(500ms)、限位刻度正确、已进入跟随期(custom_track_state=2) 时才看得见；在门禁锁死/latch/过渡期慢滑期间翻 ±1 看不出任何差别，容易误判"改符号没用"。
+- raw_ecd[4]={joint4_ecd,joint2_ecd,joint1_ecd,joint3_ecd}(:251-256)：**四路全对**（见上方"已澄清"条），交叉是主手槽位→臂关节的重排，不是错位。
+- [2026-12-16 10:30 读控制器端代码后的补充] 真正可疑的不是顺序而是零点/命名：①`ARM_HAND4_ZERO 2350` 只对 J4(=主手 ID3 腕)再减 2350 计数≈3.605 rad，而主手端 `Usart_Send.c:21-24` 四路已各减 `Joint_n_Zero_angle`，若主手刷的是这份工程则该补偿重复，会让腕目标系统偏 -3.605 rad；需 Watch 看主手腕摆零位时 `arm_ctrl.joint_data.joint3_ecd` 是 ≈0 还是 ≈2350 来定。②`JIAzhuan_state` 实际是主手 `Key_GetMode()` 按键值(data[8..9])，`arm_reset` 是补零字节(data[10..11])恒 0，二者全工程只写不读，命名误导但无影响。③`joint_dir` 当前 {1,1,-1,1} 与参考副本老版 {1,1,1,-1} 的 J3/J4 符号正好对调，但老版配套 F1 ADC 增量式主手(带 `*4.0f`)，不可直接套用。
+
+- [限位反不反由 TURN 决定，与 DIR 无关] JOINTx_TURN=1 → relative_angle = pos - offset(不镜像，J1/J2/J4)；TURN=0 → offset - pos(镜像，J3)。J3 限位看起来"反"只是镜像所致，且与旧限位 [0.010,4.59675] 吻合。只有改 JOINT2_TURN 才需同步镜像限位；改 JOINT2_DIR(主手读数符号)绝不能翻限位。把 J2 限位取负互换会放行超出机械端点 0.646 rad≈37°，软限位失效。
+- [主手零点与行程中心] J2 生效区间 [-1.427537,2.073756] 中心 0.323110，主手中位(ecd≈82, DIR=1) ctrl=0.125786 偏负侧 0.1973 rad；两侧到端点余量差 22.6°，会造成"一侧提前到头"的表观怪象，属主手基准问题而非限位方向。

@@ -41,7 +41,7 @@ extern void arm_control_init(void);
   * @retval         none
   */
 void arm_frame_parse(volatile const uint8_t *buf, uint16_t len);
-#define ARM_CTRL_TIMEOUT_MS  200U   /* 超过 200ms 没收到帧就算离线 */
+#define ARM_CTRL_TIMEOUT_MS  500U   /* 超过 500ms 没收到帧才算离线(2026-12-16 放宽，避免偶发丢帧误触发离线 latch) */
 uint8_t arm_ctrl_is_online(void);
 
 #endif

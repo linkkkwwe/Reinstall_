@@ -225,8 +225,8 @@ uint16_t JOINT4_INIT_OFFSET_ECD=0.0f;
 
 
 #define JOINT1_DIR  1
-#define JOINT2_DIR  1
-#define JOINT3_DIR  -1   
+#define JOINT2_DIR  1   // 2026-12-16 恢复原先正常配置(主手 J2 与臂同向)
+#define JOINT3_DIR  -1  // 12-14 版绝对式：J3 带负号，与主手 joint1_ecd 映射配套
 #define JOINT4_DIR  1
 //确定自定义控制器的方向和工程的适配
 static const int8_t joint_dir[4] = {JOINT1_DIR, JOINT2_DIR, JOINT3_DIR, JOINT4_DIR};
@@ -239,93 +239,31 @@ static const int8_t joint_dir[4] = {JOINT1_DIR, JOINT2_DIR, JOINT3_DIR, JOINT4_D
 static void get_arm_control_data(arm_control_t *get_data) {
     if (get_data == NULL || get_data->arm_ctrl == NULL) return;
     
-    static bool first_run = true;
-    static bool is_global_init = false;
-    if(!is_global_init) {
-        memset(joint_multi_circle, 0, sizeof(joint_multi_circle));
-        is_global_init = true;
-    }
+    /* 主手 DMA_CAN 发的就是有符号多圈绝对计数，插线时不能再把当前姿态清零，
+       否则主手角与 relative_angle 基准不一致，连上就会冲到对面限位。 */
+    if (!arm_ctrl_is_online()) return;
 
-    // 进入临界区，复制 joint_data
     taskENTER_CRITICAL();
-    // 等主手发来有效帧再记零位，避免车端先启动时把空数据当成零位。
-    if (first_run && !arm_ctrl_is_online()) {
-        taskEXIT_CRITICAL();
-        return;
-    }
     local_ctrl.joint_data = get_data->arm_ctrl->joint_data;
     taskEXIT_CRITICAL();
 
-    // 1. 获取原始编码器值并加上偏移修正
-    uint16_t raw_ecd[4] = {
-        local_ctrl.joint_data.joint4_ecd,
-        local_ctrl.joint_data.joint2_ecd,
-        local_ctrl.joint_data.joint1_ecd,
-        local_ctrl.joint_data.joint3_ecd
+    /* 字段映射沿用原工程顺序：raw_ecd[0..3] 依次对应 J1/J2/J3/J4。 */
+    int16_t raw_ecd[4] = {
+        (int16_t)local_ctrl.joint_data.joint4_ecd,
+        (int16_t)local_ctrl.joint_data.joint2_ecd,
+        (int16_t)local_ctrl.joint_data.joint1_ecd,
+        (int16_t)local_ctrl.joint_data.joint3_ecd
     };
-    uint16_t joint_ecd[4];
-    joint_ecd[0] = (raw_ecd[0] + JOINT1_INIT_OFFSET_ECD) & 0xFFF;
-    joint_ecd[1] = (raw_ecd[1] + JOINT2_INIT_OFFSET_ECD) & 0xFFF;
-    joint_ecd[2] = (raw_ecd[2] + JOINT3_INIT_OFFSET_ECD) & 0xFFF;
-    joint_ecd[3] = (raw_ecd[3] + JOINT4_INIT_OFFSET_ECD) & 0xFFF;
 
-    // 2. 第一次运行时初始化（保持不变）
-    if(first_run) {
-        for(int i = 0; i < 4; i++) {
-            joint_multi_circle[i].last_ecd = joint_ecd[i];
-            joint_multi_circle[i].ecd_init = joint_ecd[i];
-            joint_multi_circle[i].circle_cnt = 0;
-            joint_multi_circle[i].total_angle = 0.0f;
-        }
-        first_run = false;
-        return;  // 第一次只初始化，不计算角度
+    fp32 joint_rad[4];
+    for (uint8_t i = 0; i < 4; i++)
+    {
+        fp32 ecd = (fp32)raw_ecd[i];
+        if (i == 3) ecd -= (fp32)ARM_HAND4_ZERO;   // J4 减主手出厂零位
+        joint_rad[i] = ecd * MOTOR_ECD_TO_RAD * joint_dir[i];
+        joint_multi_circle[i].total_angle = joint_rad[i];  // 保留供 Watch 观察
     }
 
-    
-    static uint16_t last_key = 0;  // 记录上一次按键状态
-    uint16_t current_key = get_data->Arm_rc_ctrl ? get_data->Arm_rc_ctrl->key.v : 0;
-    
-    if ((current_key & KEY_PRESSED_OFFSET_Z) && !(last_key & KEY_PRESSED_OFFSET_Z)) {
-        for(int i = 0; i < 4; i++) {
-            joint_multi_circle[i].last_ecd = joint_ecd[i];
-            joint_multi_circle[i].ecd_init = joint_ecd[i];
-            joint_multi_circle[i].circle_cnt = 0;
-            joint_multi_circle[i].total_angle = 0.0f;
-        }
-    }
-    last_key = current_key;
- 
-
-    // 3. 正常角度计算（多圈处理）
-    fp32 joint_rad[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for(uint8_t i = 0; i < 4; i++) {
-        MultiCircleData_t *circle = &joint_multi_circle[i];
-        uint16_t curr_ecd = joint_ecd[i];
-        int16_t short_diff = (int16_t)curr_ecd - (int16_t)circle->last_ecd;
-
-        if(short_diff < -ECD_HALF) {
-            int32_t long_diff = (int32_t)curr_ecd + ECD_MAX - (int32_t)circle->last_ecd;
-            if(long_diff > 0 && long_diff < ECD_HALF) {
-                circle->circle_cnt++;
-            }
-        }
-        else if(short_diff > ECD_HALF) {
-            int32_t long_diff = (int32_t)curr_ecd - ECD_MAX - (int32_t)circle->last_ecd;
-            if(long_diff < 0 && long_diff > -ECD_HALF) {
-                circle->circle_cnt--;
-            }
-        }
-
-        int32_t total_ecd = (int32_t)curr_ecd - (int32_t)circle->ecd_init
-                          + circle->circle_cnt * ECD_MAX;
-        float angle = total_ecd * MOTOR_ECD_TO_RAD * joint_dir[i];
-
-        joint_rad[i] = angle;
-        circle->total_angle = angle;
-        circle->last_ecd = curr_ecd;
-    }
-
-    // 4. 设置关节角度（输出到全局变量）
     joint_angle_set.joint1_angle = joint_rad[0];
     joint_angle_set.joint2_angle = joint_rad[1];
     joint_angle_set.joint3_angle = joint_rad[2];
@@ -401,21 +339,21 @@ void arm_offset_init(arm_control_t *init)
 	  //上电记录输出轴位置作为电机偏移
 	  //fp32 joint1_init_rad=-0.0036239624;
     init->arm_j1_motor.offset_rad = -0.0036239624;
-    init->arm_j1_motor.max_relative_angle = PI;
-    init->arm_j1_motor.min_relative_angle = -PI;//正反移动180度
+    init->arm_j1_motor.min_relative_angle = JOINT1_MIN_RAD + ARM_MARGIN_RAD;
+    init->arm_j1_motor.max_relative_angle = JOINT1_MAX_RAD - ARM_MARGIN_RAD;
 //    fp32 joint2_init_rad=0.0f;
 //	 fp32 joint3_init_rad=0.0f;
-    init->arm_j2_motor.offset_rad = -1.72980118;
-    init->arm_j2_motor.max_relative_angle = JOINT2_MAX_RAD;   // 实测零点侧
-    init->arm_j2_motor.min_relative_angle = JOINT2_MIN_RAD;   // 实测另一端
-	
-    init->arm_j3_motor.offset_rad = -0.931754112;
-    init->arm_j3_motor.max_relative_angle = JOINT3_MAX_RAD;   // TURN=-1 镜像，实测另一端 +4.649
-    init->arm_j3_motor.min_relative_angle = JOINT3_MIN_RAD;   // 实测零点侧 +0.0038
-    
-    init->arm_j4_motor.offset_rad = -1.89002037;
-    init->arm_j4_motor.max_relative_angle = 2*PI;
-    init->arm_j4_motor.min_relative_angle = -2*PI;//正反移动180度
+    init->arm_j2_motor.offset_rad = JOINT2_ZERO_RAD;
+    init->arm_j2_motor.min_relative_angle = JOINT2_MIN_RAD + ARM_MARGIN_J23_RAD;
+    init->arm_j2_motor.max_relative_angle = JOINT2_MAX_RAD - ARM_MARGIN_J23_RAD;
+
+    init->arm_j3_motor.offset_rad = JOINT3_ZERO_RAD;
+    init->arm_j3_motor.min_relative_angle = JOINT3_MIN_RAD + ARM_MARGIN_J23_RAD;
+    init->arm_j3_motor.max_relative_angle = JOINT3_MAX_RAD - ARM_MARGIN_J23_RAD;
+
+    init->arm_j4_motor.offset_rad = JOINT4_ZERO_RAD;
+    init->arm_j4_motor.min_relative_angle = JOINT4_MIN_RAD + ARM_MARGIN_RAD;
+    init->arm_j4_motor.max_relative_angle = JOINT4_MAX_RAD - ARM_MARGIN_RAD;
 	
 }
 
@@ -719,6 +657,16 @@ static void DM_joint_relative_angle_limit(DM_Motor_t *arm_motor, fp32 joint_angl
         if      (idx == 1) ctrl_angle = joint_angle_set.joint2_angle;
         else if (idx == 2) ctrl_angle = joint_angle_set.joint3_angle;
         else if (idx == 3) ctrl_angle = joint_angle_set.joint4_angle;
+
+        /* 姿态对齐门禁：主手零位必须与臂标定零点对齐才允许进档跟随。
+           只在进档那一帧判定，追上后的正常跟随期完全不干预，不影响正常使用。 */
+        if (custom_track_state[idx] == 0 &&
+            arm_motor->arm_motor_measure->err != 0 &&
+            fabsf(ctrl_angle - arm_motor->relative_angle) > ARM_ALIGN_GAP_RAD)
+        {
+            arm_motor->relative_angle_set = arm_motor->relative_angle;  // 原地保持，不追
+            return;
+        }
 
         if (custom_track_state[idx] == 0 && arm_motor->arm_motor_measure->err != 0)
         {

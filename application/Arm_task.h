@@ -33,17 +33,29 @@ extern arm_control_t arm_control;
 #define motor_time 600
 
 //*自定义控制器宏定义*//
-#define JOINT1_MAX_RAD 4*PI
-#define JOINT1_MIN_RAD -4*PI
+#define JOINT1_MAX_RAD   7.49656677f  // 2026-12-15 实测机械端点（正端）
+#define JOINT1_MIN_RAD  (-10.352293f)  // 2026-12-15 实测机械端点（负端）
 
-#define JOINT2_MAX_RAD -0.010000   // 实测：零点即一端限位，留 0.01 余量
-#define JOINT2_MIN_RAD -4.185141   // 实测另一端 -4.2351，留 0.05 余量
+/* J2（2026-12-16）：以下两个端点是电机反馈 pos，单位 rad。
+   主手第二路已在发送端扣除零点。实臂以较大 pos 端为零，向另一端运动时相对角减小。
+   JOINT2_TURN = 1，反馈角 = pos - 零点，发送位置 = 目标角 + 零点。 */
+#define JOINT2_POS_MAX_RAD   2.41874599f
+#define JOINT2_POS_MIN_RAD  (-1.16254711f)
+#define JOINT2_ZERO_RAD      JOINT2_POS_MAX_RAD
+#define JOINT2_MAX_RAD       (JOINT2_POS_MAX_RAD - JOINT2_ZERO_RAD)  // 0
+#define JOINT2_MIN_RAD       (JOINT2_POS_MIN_RAD - JOINT2_ZERO_RAD)  // -3.5812931
 
-#define JOINT3_MAX_RAD 4.599043    // JOINT3_TURN=-1（相对角取负），实测另一端 +4.649，留 0.05
-#define JOINT3_MIN_RAD 0.010000     // JOINT3_TURN=-1，零点侧 +0.0038，留余量
-
-#define JOINT4_MAX_RAD 4*PI
-#define JOINT4_MIN_RAD -4*PI
+/* J3、J4 保留原标定。 */
+#define JOINT3_ZERO_RAD (-0.976768494f)
+#define JOINT4_ZERO_RAD (-1.70195293f)
+#define JOINT3_MAX_RAD    4.627297876f  // 2026-12-16 由 pos 端点换算(正端, TURN=0 镜像)
+#define JOINT3_MIN_RAD  (-0.106431961f) // 2026-12-16 由 pos 端点换算(负端)
+#define JOINT4_MAX_RAD  ( 2.0f*PI - 0.18806744f)
+#define JOINT4_MIN_RAD  (-2.0f*PI - 0.18806744f)
+#define ARM_MARGIN_RAD   0.040f   // 软限位内缩余量
+#define ARM_MARGIN_J23_RAD 0.040f   // arm_offset_init 只内缩一次，J2 零点指令停在端点内 0.04 rad
+#define ARM_HAND4_ZERO   2350      // 主手第三路(joint3_ecd)对应 J4 的出厂零位计数
+#define ARM_ALIGN_GAP_RAD 11.0f    // 进档时主手角与实臂角允许的最大偏差(rad)，2026-12-16 放大到覆盖全部四关节任意上电位置
 
 #ifndef CLAMP  //判断是否超出最大值最小值，限幅
 #define CLAMP(value, min, max) \
