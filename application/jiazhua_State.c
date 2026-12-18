@@ -2,6 +2,7 @@
 #include "remote_control.h"
 #include "arm_set_behaviour.h"
 #include "arm_control.h"
+#include "CAN_receive.h"
 
 extern arm_control_t arm_control;
 
@@ -16,12 +17,42 @@ static void jiazhua_choose(volatile fp32 *add_angle);
 
 void joint_task(void const *pvParameters)
 {
-    vTaskDelay(500);
-    DMM_enable_motor_mode(CAN_jiazhua_MOTOR_ID, MIT_MODE);
     volatile fp32 control_angle = 0.0f;
+    uint8_t stopped = 0U;
+    uint32_t last_cmd = 0U;
+    vTaskDelay(500);
 
-    while(1)
+    while (1)
     {
+        const uint32_t now = HAL_GetTick();
+        const uint8_t fresh = arm_can_diag.grip.feedback_count != 0U &&
+            (uint32_t)(now - arm_can_diag.grip.last_feedback_ms) <= 100U;
+
+        /* 夹爪是独立任务。上电或切回无力时撤销上一条位置指令，
+           不再自动使能。反馈查询由 CAN 任务负责，不依赖开合动作。 */
+        if (arm_behaviour == ARM_ZERO_FORCE || arm_control.Arm_rc_ctrl == NULL)
+        {
+            if (!stopped || (arm_can_diag.grip.status == 1U && (uint32_t)(now - last_cmd) >= 100U))
+            {
+                DMM_disable_motor_mode(CAN_jiazhua_MOTOR_ID, MIT_MODE);
+                last_cmd = now;
+            }
+            stopped = 1U;
+            vTaskDelay(10);
+            continue;
+        }
+        stopped = 0U;
+        /* 仅在收到明确的失能状态时补使能。无回包或故障时不下发夹持目标。 */
+        if (!fresh || arm_can_diag.grip.status != 1U)
+        {
+            if (fresh && arm_can_diag.grip.status == 0U && (uint32_t)(now - last_cmd) >= 100U)
+            {
+                DMM_enable_motor_mode(CAN_jiazhua_MOTOR_ID, MIT_MODE);
+                last_cmd = now;
+            }
+            vTaskDelay(10);
+            continue;
+        }
         jiazhua_choose(&control_angle);
 
         /* 目标限幅：夹爪行程 [全闭, 全开]，超出截断 */
@@ -74,10 +105,4 @@ static void jiazhua_choose(volatile fp32 *add_angle)
         *add_angle = close_angle;
     else
         *add_angle = init_angle;
-		  if(arm_control.arm_jiazhua_motor.arm_motor_measure->err==0)//防止机器人掉电达妙电机失能，重新使能
-    {
-        DMM_enable_motor_mode(CAN_jiazhua_MOTOR_ID,MIT_MODE);
-        //printf("CAN_DM_J2_enable\n");
-    }	 
 }
-

@@ -11,6 +11,7 @@ extern CAN_HandleTypeDef hcan1;
 /* 电机变量声明 */
  DMMotor_measure_t DMMotor_joint1,DMMotor_joint2,DMMotor_joint3,DMMotor_joint4,DMMotor_jiazhuan;
  motor_measure_t motor_chassis[4];
+volatile arm_can_diag_t arm_can_diag;
 const DMMotor_Params_t* get_motor_params(uint8_t motor_id);
 
 //回调函数
@@ -30,14 +31,16 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan) {
         {
             DMM_J3_LatchFault((uint8_t)(rx_data[0] >> 4));
         }
-        frame.hcan = hcan;
+        frame.rx_time_ms = HAL_GetTick();
         frame.std_id = rx_header.StdId;
         frame.len = rx_header.DLC;
         memcpy(frame.data, rx_data, rx_header.DLC); 
 
         /* 根据CAN句柄加入对应接收缓冲区 */
         if (hcan == &hcan1) {
-            CAN_RingBuf_Write(&can1_rx_buf, &frame);
+            ++arm_can_diag.rx_count;
+            if (CAN_RingBuf_Write(&can1_rx_buf, &frame) != 0U)
+                ++arm_can_diag.rx_drop;
         } else if (hcan == &hcan2) {
             CAN_RingBuf_Write(&can2_rx_buf, &frame);
         }
@@ -46,9 +49,24 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan) {
     /* 重新使能接收中断 */
     HAL_CAN_ActivateNotification(hcan, CAN_IT_RX_FIFO0_MSG_PENDING);
 }
-//发送两个缓冲区的数据
+/* J4 / 夹爪静止时 pos 可以一直不变。缺帧时复用驱动的 0x7FF 只读请求，
+   不用反复使能来获取位置。正常应答时不另外增加查询。 */
+static void dm_feedback_check(volatile arm_dm_diag_t *diag, uint16_t id,
+                              uint32_t now, uint32_t *last_poll)
+{
+    diag->age_ms = diag->feedback_count ? (uint32_t)(now - diag->last_feedback_ms) : 0xFFFFFFFFU;
+    if (diag->age_ms >= 50U && (uint32_t)(now - *last_poll) >= 50U)
+    {
+        *last_poll = now;
+        ++diag->poll_count;
+        read_motor_ctrl_fbdata(id);
+    }
+}
+
+// 收发队列唯一消费者
 
 void can_process_task(void const *pvParameters) {
+    uint32_t j4_poll = 0U, grip_poll = 0U, now;
     vTaskDelay(100);  // 等待CAN外设初始化完成
 
     while (1) {
@@ -58,6 +76,10 @@ void can_process_task(void const *pvParameters) {
 
         /* 2. 处理接收缓冲区数据（解析电机参数） */
         CAN_RxBuf_Process();
+        now = HAL_GetTick();
+        arm_can_diag.esr = hcan1.Instance->ESR;
+        dm_feedback_check(&arm_can_diag.j4, CAN_joint4_MOTOR_ID, now, &j4_poll);
+        dm_feedback_check(&arm_can_diag.grip, CAN_jiazhua_MOTOR_ID, now, &grip_poll);
 
         /* 3. 任务延时（1ms，根据需求调整） */
         vTaskDelay(1);

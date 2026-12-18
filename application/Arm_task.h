@@ -33,13 +33,22 @@ extern arm_control_t arm_control;
 #define motor_time 600
 
 //*自定义控制器宏定义*//
-/* J1 底座可向两侧回转。保留原零点，先把 12-15 实测 pos 两端换到相对角。
-   JOINT1_TURN = 1，实际余量由 arm_offset_init 在两端各内缩一次。 */
-#define JOINT1_POS_MAX_RAD   7.49656677f
-#define JOINT1_POS_MIN_RAD  (-10.352293f)
-#define JOINT1_ZERO_RAD     (-0.0036239624f)
-#define JOINT1_MAX_RAD       (JOINT1_POS_MAX_RAD - JOINT1_ZERO_RAD)
-#define JOINT1_MIN_RAD       (JOINT1_POS_MIN_RAD - JOINT1_ZERO_RAD)
+/* J1 底座：车头方向为相对角 0，当前零点取 DMMotor_joint1.pos (rad)。
+   机械行程和传动比未变时，只需更新下面的车头读数。 */
+#define JOINT1_ZERO_RAD      1.38609123f    // 2026-12-18 朝车头
+
+/* 12-17 同一轮测得的负端、正端和车头读数，仅用来计算相对角范围。
+   不能用新零点减旧端点。重新标定行程时这三个值应一起更新。
+   工作区从负端起算，arm_offset_init 最后在两端各内缩 0.04 rad。 */
+#define JOINT1_CAL_MIN_RAD  (-6.0980773f)
+#define JOINT1_CAL_MAX_RAD   10.0616083145f
+#define JOINT1_CAL_ZERO_RAD (-3.58491611f)
+#define ARM_J1_BELT_RATIO    2.2767f         // 电机输出轴转数 / 底座转数
+#define JOINT1_TRAVEL_DEG    178.0f          // 底座两侧合计
+#define JOINT1_MIN_RAD       (JOINT1_CAL_MIN_RAD - JOINT1_CAL_ZERO_RAD)
+#define JOINT1_MECH_MAX_RAD  (JOINT1_CAL_MAX_RAD - JOINT1_CAL_ZERO_RAD)
+#define JOINT1_WORK_MAX_RAD  (JOINT1_MIN_RAD + JOINT1_TRAVEL_DEG * (PI / 180.0f) * ARM_J1_BELT_RATIO)
+#define JOINT1_MAX_RAD       ((JOINT1_WORK_MAX_RAD < JOINT1_MECH_MAX_RAD) ? JOINT1_WORK_MAX_RAD : JOINT1_MECH_MAX_RAD)
 
 /* J2（2026-12-16）：以下两个端点是电机反馈 pos，单位 rad。
    主手第二路已在发送端扣除零点。实臂以较大 pos 端为零，向另一端运动时相对角减小。
@@ -60,7 +69,6 @@ extern arm_control_t arm_control;
 #define ARM_MARGIN_RAD   0.040f   // 软限位内缩余量
 #define ARM_MARGIN_J23_RAD 0.040f   // arm_offset_init 只内缩一次，J2 零点指令停在端点内 0.04 rad
 #define ARM_HAND4_ZERO   2350      // 主手第三路(joint3_ecd)对应 J4 的出厂零位计数
-#define ARM_J1_BELT_RATIO 2.2767f   // J1 腰带传动比：臂 J1 目标角 = 主手腰角 × 该系数
 #define ARM_ALIGN_GAP_RAD 11.0f    // 进档前比较主手角与实臂相对角，二者均保留圈数，单位 rad
 
 #ifndef CLAMP  //判断是否超出最大值最小值，限幅

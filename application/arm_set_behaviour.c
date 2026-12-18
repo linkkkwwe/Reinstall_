@@ -78,9 +78,8 @@ void Arm_behaviour_set(arm_control_t *arm_set_struct)
     static bool_t first_init = 1;
     if (first_init)
     {
-        /* 2026-12-10 默认改为自定义控制器模式（零点与限位已按实测标定）；
-           无串口数据时目标=0，机械臂停在零点附近；要无力可在 Watch 里改 arm_behaviour */
-        arm_behaviour = ARM_CUSTOM_ANGLE;
+        /* 上电默认无力，随后按拨杆和按键选择模式。 */
+        arm_behaviour = ARM_ZERO_FORCE;
         first_init = 0;
     }
 

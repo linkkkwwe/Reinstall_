@@ -1,4 +1,6 @@
 #include "can_buffer.h"
+#include "FreeRTOS.h"
+#include "task.h"
 #include "CAN_receive.h"
 #include "DMMotor.h"
 #include "dm_motor_drv.h"
@@ -23,40 +25,62 @@ void CAN_RingBuf_Init(CAN_RingBuf_t *buf) {
     buf->count = 0;
     memset(buf->buf, 0, sizeof(buf->buf));
 }
-//写入队列
-uint8_t CAN_RingBuf_Write(CAN_RingBuf_t *buf, const CAN_Frame_t *frame) {
+/* 判空、判满与修改索引放在同一临界区，恢复调用前的中断状态。 */
+uint8_t CAN_RingBuf_Write(CAN_RingBuf_t *buf, const CAN_Frame_t *frame)
+{
+    uint32_t mask;
     if (buf == NULL || frame == NULL) return 1;
-    if (buf->count >= CAN_TX_BUF_SIZE) return 1;  // 队列满
-
-    /* 关中断保护，避免中断/任务同时写 */
+    mask = __get_PRIMASK();
     __disable_irq();
-    buf->buf[buf->tail] = *frame;//将队列写入值
-    buf->tail = (buf->tail + 1) % CAN_TX_BUF_SIZE;
-    buf->count++;
-    __enable_irq();
+    if (buf->count >= CAN_TX_BUF_SIZE)
+    {
+        if (buf == &can1_tx_buf) ++arm_can_diag.tx_drop;
+        __set_PRIMASK(mask);
+        return 1;
+    }
+    buf->buf[buf->tail] = *frame;
+    buf->tail = (buf->tail + 1U) % CAN_TX_BUF_SIZE;
+    ++buf->count;
+    __set_PRIMASK(mask);
     return 0;
 }
-//读队列
-uint8_t CAN_RingBuf_Read(CAN_RingBuf_t *buf, CAN_Frame_t *frame) {
-    if (buf == NULL || frame == NULL) return 1;
-    if (buf->count == 0) return 1;  // 队列空
 
-    /* 关中断保护，避免中断/任务同时读 */
+static uint8_t can_ring_front(CAN_RingBuf_t *buf, CAN_Frame_t *frame, uint8_t remove)
+{
+    uint32_t mask;
+    if (buf == NULL || frame == NULL) return 1;
+    mask = __get_PRIMASK();
     __disable_irq();
-    *frame = buf->buf[buf->head];//读取队列的值
-    buf->head = (buf->head + 1) % CAN_TX_BUF_SIZE;
-    buf->count--;
-    __enable_irq();
+    if (buf->count == 0U)
+    {
+        __set_PRIMASK(mask);
+        return 1;
+    }
+    *frame = buf->buf[buf->head];
+    if (remove)
+    {
+        buf->head = (buf->head + 1U) % CAN_TX_BUF_SIZE;
+        --buf->count;
+    }
+    __set_PRIMASK(mask);
     return 0;
 }
-//清除缓存区的值
-void CAN_RingBuf_Clear(CAN_RingBuf_t *buf) {
+
+uint8_t CAN_RingBuf_Read(CAN_RingBuf_t *buf, CAN_Frame_t *frame)
+{
+    return can_ring_front(buf, frame, 1U);
+}
+
+void CAN_RingBuf_Clear(CAN_RingBuf_t *buf)
+{
+    uint32_t mask;
     if (buf == NULL) return;
-    __disable_irq();//将头部尾部和数据清空
+    mask = __get_PRIMASK();
+    __disable_irq();
     buf->head = 0;
     buf->tail = 0;
     buf->count = 0;
-    __enable_irq();
+    __set_PRIMASK(mask);
 }
 
 //把数据从队列发送
@@ -64,7 +88,6 @@ uint8_t CAN_Send_Enqueue(CAN_HandleTypeDef *hcan, uint32_t std_id, const uint8_t
     if (hcan == NULL || data == NULL || len > 8) return 1;
 
     CAN_Frame_t frame = {0};
-    frame.hcan = hcan;
     frame.std_id = std_id;
     frame.len = len;
     memcpy(frame.data, data, len);
@@ -89,46 +112,82 @@ uint8_t CAN_TxBuf_Process(CAN_HandleTypeDef *hcan, CAN_RingBuf_t *tx_buf) {
     tx_header.IDE = CAN_ID_STD;
     tx_header.RTR = CAN_RTR_DATA;
 
-    // 循环发送：直到缓冲区空 或 邮箱满
-    while (CAN_RingBuf_Read(tx_buf, &frame) == 0) {
+    /* CAN 任务是唯一消费者。先看队首，HAL 接收后才出队。
+       邮箱满时不再先取出再回退 head，防止生产者刚好覆盖这个槽。 */
+    while (can_ring_front(tx_buf, &frame, 0U) == 0U) {
         const uint8_t is_joint3 = hcan == &hcan1 &&
             frame.std_id == CAN_joint3_MOTOR_ID + MIT_MODE;
-        if (is_joint3 && !DMM_J3_AllowTx(frame.data, frame.len))
+        const uint8_t is_grip = hcan == &hcan1 &&
+            frame.std_id == CAN_jiazhua_MOTOR_ID + MIT_MODE;
+        static const uint8_t disable_cmd[8] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFD};
+
+        /* 切回无力时丢弃已排队的夹爪使能和位置帧，只允许失能帧通过。
+           0x7FF 的只读反馈请求不受影响。J3 保留原来的故障锁定。 */
+        if ((is_joint3 && !DMM_J3_AllowTx(frame.data, frame.len)) ||
+            (is_grip && arm_behaviour == ARM_ZERO_FORCE &&
+             (frame.len != 8U || memcmp(frame.data, disable_cmd, 8U) != 0)))
         {
+            CAN_RingBuf_Read(tx_buf, &frame);
             continue;
         }
-
+        if (HAL_CAN_GetTxMailboxesFreeLevel(hcan) == 0U) break;
         tx_header.StdId = frame.std_id;
         tx_header.DLC = frame.len;
-
-        // 若邮箱满，直接重新入队并退出（避免死等）
-        if (HAL_CAN_GetTxMailboxesFreeLevel(hcan) == 0) {
-            __disable_irq();
-            tx_buf->head = (tx_buf->head - 1 + CAN_TX_BUF_SIZE) % CAN_TX_BUF_SIZE;
-            tx_buf->count++;
-            __enable_irq();
-            break; // 邮箱满，下次再发
+        if (HAL_CAN_AddTxMessage(hcan, &tx_header, frame.data, &tx_mailbox) != HAL_OK)
+        {
+            if (hcan == &hcan1) ++arm_can_diag.tx_error;
+            break;
         }
-
-        // 尝试发送，失败则重新入队并继续循环
-        if (HAL_CAN_AddTxMessage(hcan, &tx_header, frame.data, &tx_mailbox) == HAL_OK) {
-            if (is_joint3)
-            {
-                DMM_J3_RecordMailbox(frame.data);
-            }
-            send_cnt++;
-        } else {
-            __disable_irq();
-            tx_buf->head = (tx_buf->head - 1 + CAN_TX_BUF_SIZE) % CAN_TX_BUF_SIZE;
-            tx_buf->count++;
-            __enable_irq();
-            break; // 稍后重试队首，避免 HAL 连续返回错误时卡在本轮
+        if (is_joint3) DMM_J3_RecordMailbox(frame.data);
+        if (is_grip) ++arm_can_diag.grip.mailbox_count;
+        if (hcan == &hcan1 && frame.std_id == 0x7FFU && frame.len == 4U &&
+            frame.data[1] == 0U && frame.data[2] == 0xCCU && frame.data[3] == 0U)
+        {
+            if (frame.data[0] == CAN_joint4_MOTOR_ID) ++arm_can_diag.j4.poll_mailbox;
+            if (frame.data[0] == CAN_jiazhua_MOTOR_ID) ++arm_can_diag.grip.poll_mailbox;
         }
+        if (hcan == &hcan1 && frame.std_id == CAN_joint4_MOTOR_ID + MIT_MODE)
+            ++arm_can_diag.j4.mailbox_count;
+        CAN_RingBuf_Read(tx_buf, &frame);
+        ++send_cnt;
     }
     return send_cnt;
 }
 
 /************************** 接收缓冲区数据解析（任务中处理） **************************/
+/* J4、夹爪同时核对反馈 ID 和反馈首字节的电机号。
+   算完一整帧再更新，避免高优先级 arm_task 读到新状态和旧位置。 */
+static void can_decode_end_motor(const CAN_Frame_t *frame, uint8_t id,
+                                 DMMotor_measure_t *motor, volatile arm_dm_diag_t *diag)
+{
+    DMMotor_measure_t sample;
+    const DMMotor_Params_t *p = get_motor_params(id);
+    uint32_t mask;
+    if (p == NULL || frame->len != 8U || (frame->data[0] & 0x0FU) != id)
+    {
+        ++diag->bad_count;
+        return;
+    }
+    get_DMMotor_measure(&sample, frame->data);
+    sample.pos = uint_to_float(sample.pos_int, p->P_MIN, p->P_MAX, 16);
+    sample.vel = uint_to_float(sample.vel_int, p->V_MIN, p->V_MAX, 12);
+    sample.tor = uint_to_float(sample.tor_int, p->T_MIN, p->T_MAX, 12);
+    mask = __get_PRIMASK();
+    __disable_irq();
+    *motor = sample;
+    diag->last_feedback_ms = HAL_GetTick();
+    diag->status = sample.err;
+    ++diag->feedback_count;
+    __set_PRIMASK(mask);
+}
+
+static uint32_t arm_j2_feedback_ms;
+static uint32_t arm_j3_feedback_ms;
+
+uint32_t CAN_GetArmGravityFeedbackTime(uint16_t motor_id)
+{
+    return motor_id == CAN_joint2_MOTOR_ID ? arm_j2_feedback_ms : arm_j3_feedback_ms;
+}
 uint8_t CAN_RxBuf_Process(void) {
     uint8_t process_cnt = 0;
     CAN_Frame_t frame;
@@ -138,6 +197,22 @@ uint8_t CAN_RxBuf_Process(void) {
     while (CAN_RingBuf_Read(&can1_rx_buf, &frame) == 0) {
         process_cnt++;
         /* 解析CAN1接收的数据（达妙电机/底盘电机） */
+        if (frame.len == 8U)
+        {
+            const uint8_t id = frame.data[0] & 0x0FU;
+            if (id == CAN_joint4_MOTOR_ID && frame.std_id != CAN_joint4_REC_ID)
+            {
+                arm_can_diag.j4.other_id = (uint16_t)frame.std_id;
+                ++arm_can_diag.j4.other_count;
+            }
+            if (id == CAN_jiazhua_MOTOR_ID && frame.std_id != CAN_jiazhuan_REC_ID)
+            {
+                arm_can_diag.grip.other_id = (uint16_t)frame.std_id;
+                ++arm_can_diag.grip.other_count;
+            }
+        }
+        /* Publish decoded positions and their RX timestamps together. */
+        taskENTER_CRITICAL();
         switch (frame.std_id) {
             case CAN_joint1_REC_ID:
                 get_DMMotor_measure(&DMMotor_joint1, frame.data);
@@ -149,12 +224,17 @@ uint8_t CAN_RxBuf_Process(void) {
                 }
                 break;
             case CAN_joint2_REC_ID:
+                if (frame.len != 8U || (frame.data[0] & 0x0FU) != CAN_joint2_MOTOR_ID)
+                {
+                    break;
+                }
                 get_DMMotor_measure(&DMMotor_joint2, frame.data);
                 params = get_motor_params(DM10010_ID);
                 if (params) {
                     DMMotor_joint2.pos = uint_to_float(DMMotor_joint2.pos_int, params->P_MIN, params->P_MAX, 16);
                     DMMotor_joint2.vel = uint_to_float(DMMotor_joint2.vel_int, params->V_MIN, params->V_MAX, 12);
                     DMMotor_joint2.tor = uint_to_float(DMMotor_joint2.tor_int, params->T_MIN, params->T_MAX, 12);
+                    arm_j2_feedback_ms = frame.rx_time_ms;
                 }
                 break;
             case CAN_joint3_REC_ID:
@@ -170,29 +250,19 @@ uint8_t CAN_RxBuf_Process(void) {
                     DMMotor_joint3.tor = uint_to_float(DMMotor_joint3.tor_int, params->T_MIN, params->T_MAX, 12);
                     /* 位置解析完成后才把这帧标为可用于闭环。 */
                     DMM_J3_RecordFeedback(DMMotor_joint3.err);
+                    arm_j3_feedback_ms = frame.rx_time_ms;
                 }
 							
                 break;
             case CAN_joint4_REC_ID:
-                get_DMMotor_measure(&DMMotor_joint4, frame.data);
-                params = get_motor_params(DM6220_ID);
-                if (params) {
-                    DMMotor_joint4.pos = uint_to_float(DMMotor_joint4.pos_int, params->P_MIN, params->P_MAX, 16);
-                    DMMotor_joint4.vel = uint_to_float(DMMotor_joint4.vel_int, params->V_MIN, params->V_MAX, 12);
-                    DMMotor_joint4.tor = uint_to_float(DMMotor_joint4.tor_int, params->T_MIN, params->T_MAX, 12);
-                }
-								break;
+                can_decode_end_motor(&frame, CAN_joint4_MOTOR_ID, &DMMotor_joint4, &arm_can_diag.j4);
+                break;
             case CAN_jiazhuan_REC_ID:
-                get_DMMotor_measure(&DMMotor_jiazhuan, frame.data);
-                params = get_motor_params(DMJIAZHUAN_ID);
-                if (params) {
-                    DMMotor_jiazhuan.pos = uint_to_float(DMMotor_jiazhuan.pos_int, params->P_MIN, params->P_MAX, 16);
-                    DMMotor_jiazhuan.vel = uint_to_float(DMMotor_jiazhuan.vel_int, params->V_MIN, params->V_MAX, 12);
-                    DMMotor_jiazhuan.tor = uint_to_float(DMMotor_jiazhuan.tor_int, params->T_MIN, params->T_MAX, 12);
-                }
+                can_decode_end_motor(&frame, CAN_jiazhua_MOTOR_ID, &DMMotor_jiazhuan, &arm_can_diag.grip);
                 break;
             default: break;
         }
+        taskEXIT_CRITICAL();
     }
 
     /* 处理CAN2接收缓冲区（底盘3508电机） */

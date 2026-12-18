@@ -11,7 +11,7 @@
 
 
 typedef struct {
-    CAN_HandleTypeDef *hcan;    // CAN句柄（hcan1/hcan2）
+    uint32_t rx_time_ms;       /* HAL tick captured on reception. */
     uint32_t std_id;            // 标准ID
     uint8_t data[8];            // 数据域
     uint8_t len;                // 数据长度（0~8）
@@ -86,6 +86,7 @@ uint8_t CAN_TxBuf_Process(CAN_HandleTypeDef *hcan, CAN_RingBuf_t *tx_buf);
  * @retval 处理的帧数
  */
 uint8_t CAN_RxBuf_Process(void);
+uint32_t CAN_GetArmGravityFeedbackTime(uint16_t motor_id);
 
 #endif /* __CAN_BUFFER_H */
 

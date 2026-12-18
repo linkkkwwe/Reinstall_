@@ -871,6 +871,16 @@
               <FilePath>..\application\Arm_task.c</FilePath>
             </File>
             <File>
+              <FileName>arm_gravity_comp.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\application\arm_gravity_comp.c</FilePath>
+            </File>
+            <File>
+              <FileName>arm_gravity_comp.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>..\application\arm_gravity_comp.h</FilePath>
+            </File>
+            <File>
               <FileName>arm_set_behaviour.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\application\arm_set_behaviour.c</FilePath>

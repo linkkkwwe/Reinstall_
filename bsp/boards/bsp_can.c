@@ -13,14 +13,12 @@ CAN_RxFrame_TypeDef CAN1_RxInstance;
 
 void bsp_can_init(void)
 {
-    can_filter_init(); // 只配置滤波器，不启动CAN
-//    HAL_CAN_Start(&hcan1); // 启动CAN（仅一次）
-//    HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING); // 使能中断（仅一次）
-  //对can1，can2发送接收缓存区进行初始化
+    // 先清队列再开 CAN 中断，避免清掉启动时到达的第一帧。
     CAN_RingBuf_Init(&can1_tx_buf);
     CAN_RingBuf_Init(&can2_tx_buf);
     CAN_RingBuf_Init(&can1_rx_buf);
     CAN_RingBuf_Init(&can2_rx_buf);
+    can_filter_init();
 
 
 
@@ -35,7 +33,8 @@ void bsp_can_init(void)
 **/
 void can_filter_init(void)
 {
-    CAN_FilterTypeDef can_filter_st;
+    CAN_FilterTypeDef can_filter_st = {0};
+    can_filter_st.SlaveStartFilterBank = 14;
     can_filter_st.FilterActivation = ENABLE;
     can_filter_st.FilterMode = CAN_FILTERMODE_IDMASK;
     can_filter_st.FilterScale = CAN_FILTERSCALE_32BIT;
@@ -50,7 +49,6 @@ void can_filter_init(void)
     HAL_CAN_ActivateNotification(&hcan1, CAN_IT_RX_FIFO0_MSG_PENDING);
 
 
-    can_filter_st.SlaveStartFilterBank = 14;
     can_filter_st.FilterBank = 14;
     HAL_CAN_ConfigFilter(&hcan2, &can_filter_st);
     HAL_CAN_Start(&hcan2);

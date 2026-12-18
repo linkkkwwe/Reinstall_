@@ -1,4 +1,5 @@
 #include "Arm_task.h"
+#include "arm_gravity_comp.h"
 #include "main.h"
 #include "cmsis_os.h"
 #include "user_lib.h"
@@ -110,7 +111,8 @@ typedef enum
     FOLLOW_RAMP,            // 过渡步进
     FOLLOW_TRACK,           // 跟随步进
     FOLLOW_LIMIT_LOW,       // 本周期目标被截到下限
-    FOLLOW_LIMIT_HIGH       // 本周期目标被截到上限
+    FOLLOW_LIMIT_HIGH,      // 本周期目标被截到上限
+    FOLLOW_J1_OUTSIDE       // J1 起点在工作区外，禁止自动拉回边缘
 } arm_follow_reason_t;
 
 typedef struct
@@ -152,34 +154,35 @@ static void arm_follow_note(uint8_t idx, arm_follow_reason_t reason)
 // 距目标小于这个值(约 3 度)就认为过渡完成，切入跟随期。
 #define CUSTOM_ALIGN_BAND        0.05f
 
-/* ===================== 重力补偿（参照 DMA_CAN 主手做法） =====================
-   在 MIT 帧里加力矩前馈：τ = -A·cos(θ - φ)
-   角度用本工程的 relative_angle（标定零点处 = 0），不是电机原始 pos。
-   肩(J2) 两项：大臂自重 + 小臂自重（小臂项随“肩+肘”合成角变化）
-   肘(J3) 一项：小臂自重（用合成角，不能只看肘自己）
-   腰(J1)/腕(J4) 是回转轴，重力矩≈0，不补。
-   调参：全部初始为 0（等于没改）；A 带符号，补偿方向反了就把 A 取负。
-   力矩会在 DMM_mit_ctrl 里按各关节 T 量程自动限幅（J2/J3=±27，J1/J4=±10）。 */
-fp32 GRAV_A_J2      = 0.0f;   // 肩：大臂自重项幅值 (Nm)
-fp32 GRAV_PHI_J2    = 0.0f;   // 肩：大臂项相位 (rad)
-fp32 GRAV_A_J23     = 0.0f;   // 肩：小臂自重项幅值 (Nm)
-fp32 GRAV_PHI_J23   = 0.0f;   // 肩：小臂项相位 (rad)
-fp32 GRAV_A_J3      = 0.0f;   // 肘：小臂自重项幅值 (Nm)
-fp32 GRAV_PHI_J3    = 0.0f;   // 肘：小臂项相位 (rad)
-fp32 GRAV_ELBOW_DIR = 1.0f;   // 合成角 = θ2 + DIR·θ3；实测方向反了就改 -1
+/* 按 CAN 实际收帧时刻计算反馈年龄。任一肩肘电机超过 100 ms 时撤除补偿。 */
+#define ARM_GRAVITY_FEEDBACK_TIMEOUT_MS 100U
 
-static void arm_gravity_comp(fp32 *t1, fp32 *t2, fp32 *t3, fp32 *t4)
+static ArmGravityTorque arm_gravity_update(const arm_control_t *arm, uint32_t now_ms)
 {
-    *t1 = 0.0f;
-    *t4 = 0.0f;
+    const DM_Motor_t *j2_motor = &arm->arm_j2_motor;
+    const DM_Motor_t *j3_motor = &arm->arm_j3_motor;
+    /*
+     * 实测角和软件限位均以机械臂固定零位为基准。
+     * JOINTx_TURN 用于把电机力矩方向映射为相对角变化方向，计算限位保护。
+     * GRAV_ELBOW_DIR 在补偿模块中用于合成小臂姿态。
+     */
+    const ArmGravityJoint j2 = {
+        j2_motor->relative_angle, j2_motor->min_relative_angle, j2_motor->max_relative_angle,
+        JOINT2_TURN ? 1 : -1
+    };
+    const ArmGravityJoint j3 = {
+        j3_motor->relative_angle, j3_motor->min_relative_angle, j3_motor->max_relative_angle,
+        JOINT3_TURN > 0 ? 1 : -1
+    };
+    /* 达妙状态 1 表示已使能。J3 还需通过现有就绪及故障锁存检查。 */
+    const uint8_t feedback_ready =
+        j2_motor->arm_motor_measure->err == 1U &&
+        j3_motor->arm_motor_measure->err == 1U &&
+        (uint32_t)(now_ms - CAN_GetArmGravityFeedbackTime(CAN_joint2_MOTOR_ID)) <= ARM_GRAVITY_FEEDBACK_TIMEOUT_MS &&
+        (uint32_t)(now_ms - CAN_GetArmGravityFeedbackTime(CAN_joint3_MOTOR_ID)) <= ARM_GRAVITY_FEEDBACK_TIMEOUT_MS &&
+        DMM_J3_FeedbackReady();
 
-    fp32 th2 = arm_control.arm_j2_motor.relative_angle;   // 肩
-    fp32 th3 = arm_control.arm_j3_motor.relative_angle;   // 肘
-    fp32 eta = th2 + GRAV_ELBOW_DIR * th3;                // 小臂合成角
-
-    *t2 = -GRAV_A_J2  * cosf(th2 - GRAV_PHI_J2)
-          -GRAV_A_J23 * cosf(eta - GRAV_PHI_J23);
-    *t3 = -GRAV_A_J3  * cosf(eta - GRAV_PHI_J3);
+    return ArmGravity_Update(&j2, &j3, arm_ctrl_is_online(), feedback_ready, now_ms);
 }
 
 
@@ -190,15 +193,15 @@ void arm_task(void const *pvParameters)
     //wait a time 等待电机初始化
     vTaskDelay(Arm_INIT_time);
 	
-	  arm_init(&arm_control);//读出电机的各种值和读出遥控器
-    arm_offset_init(&arm_control);//初始化电机的值
-	  
+    arm_offset_init(&arm_control);  // 首次计算反馈和保持目标前，先装入固定零点
+    arm_init(&arm_control);
+
     Arm_feedback_update(&arm_control);//反馈值
 		 
 	      xLastWakeTime = xTaskGetTickCount();
 	while(1)
 	{
-		    CAN_RxBuf_Process();
+        // CAN 收发队列只由 can_process_task 消费，避免同时出队。
 	      arm_set_mode(&arm_control);//给结构设置模式
 		    arm_mode_change_control_transit(&arm_control);//改变模式时需要确保不会出现错误
 	      Arm_feedback_update(&arm_control);//反馈更新的值
@@ -212,6 +215,11 @@ void arm_task(void const *pvParameters)
         j3_can_set_current = arm_control.arm_j3_motor.given_current;
         j4_can_set_current = arm_control.arm_j4_motor.given_current;
 		
+      /* 退出自定义控制即清除补偿，重新进入时从零渐入。 */
+      const uint32_t gravity_now_ms = HAL_GetTick();
+      if (arm_control.arm_j1_motor.arm_motor_mode != ARM_MOTOR_CONTROL)
+          ArmGravity_Reset(gravity_now_ms);
+
       if(arm_control.arm_j1_motor.arm_motor_mode==ARM_MOTOR_RAW)//当机械臂为无力模式的时候，全部电机模式为ARM_MOTOR_RAW模式
         {
 					DMM_mit_ctrl(CAN_joint1_MOTOR_ID, j1_can_set_current, 0, 0, 0, 0);//kp,kd设置为0没有力矩输出
@@ -241,18 +249,19 @@ void arm_task(void const *pvParameters)
 				else if (arm_control.arm_j1_motor.arm_motor_mode==ARM_MOTOR_CONTROL)
 			{
 		  
-				fp32 g1, g2, g3, g4;
-				arm_gravity_comp(&g1, &g2, &g3, &g4);
+				/* 使用本周期的实测角度计算肩、肘两轴的附加力矩。 */
+				const ArmGravityTorque gravity = arm_gravity_update(&arm_control, gravity_now_ms);
 				/* 反馈未就绪(err==0)时不加刚度：上电时 pos 还是 0，relative 是错的，
 				   直接给 kp 会让电机按错误目标猛抽（还可能堵转过温）。err==1 才闭环。 */
 				fp32 kp1 = (arm_control.arm_j1_motor.arm_motor_measure->err != 0) ? JOINT1_CONTORL_KP : 0.0f;
 				fp32 kp2 = (arm_control.arm_j2_motor.arm_motor_measure->err != 0) ? JOINT2_CONTORL_KP : 0.0f;
 				fp32 kp3 = (arm_control.arm_j3_motor.arm_motor_measure->err == 1) ? JOINT3_CONTORL_KP : 0.0f;
 				fp32 kp4 = (arm_control.arm_j4_motor.arm_motor_measure->err != 0) ? JOINT4_CONTORL_KP : 0.0f;
-				DMM_mit_ctrl(CAN_joint1_MOTOR_ID,j1_can_set_current, 0,kp1,  JOINT1_CONTORL_KD, JOINT1_CONTORL_TOR + g1);//kp,kd设置为0没有力矩输出		
-				DMM_mit_ctrl(CAN_joint2_MOTOR_ID, j2_can_set_current, 0, kp2,  JOINT2_CONTORL_KD, -0.3f + g2);    
-				DMM_mit_ctrl(CAN_joint3_MOTOR_ID, j3_can_set_current, 0, kp3,  JOINT3_CONTORL_KD, 0.5f + g3);//kp,kd设置为0没有力矩输出
-				DMM_mit_ctrl(CAN_joint4_MOTOR_ID, j4_can_set_current, 0, kp4,  JOINT4_CONTORL_KD, JOINT4_CONTORL_TOR + g4);//kp,kd设置为0没有力矩输出		
+				DMM_mit_ctrl(CAN_joint1_MOTOR_ID,j1_can_set_current, 0,kp1,  JOINT1_CONTORL_KD, JOINT1_CONTORL_TOR);
+				/* J2、J3 只用标定后的重力前馈。补偿退到零后，位置和速度环仍在工作。 */
+				DMM_mit_ctrl(CAN_joint2_MOTOR_ID, j2_can_set_current, 0, kp2,  JOINT2_CONTORL_KD, gravity.j2_nm);
+				DMM_mit_ctrl(CAN_joint3_MOTOR_ID, j3_can_set_current, 0, kp3,  JOINT3_CONTORL_KD, gravity.j3_nm);
+				DMM_mit_ctrl(CAN_joint4_MOTOR_ID, j4_can_set_current, 0, kp4,  JOINT4_CONTORL_KD, JOINT4_CONTORL_TOR);
 			}
 
 		   vTaskDelayUntil(&xLastWakeTime, xFrequency);
@@ -307,7 +316,7 @@ static void get_arm_control_data(arm_control_t *get_data) {
         fp32 ecd = (fp32)raw_ecd[i];
         if (i == 3) ecd -= (fp32)ARM_HAND4_ZERO;   // J4 减主手出厂零位
         joint_rad[i] = ecd * MOTOR_ECD_TO_RAD * joint_dir[i];
-        if (i == 0) joint_rad[0] *= ARM_J1_BELT_RATIO;  // J1 腰带传动：臂角 = 主手腰角 × 2.2767
+        if (i == 0) joint_rad[0] *= ARM_J1_BELT_RATIO;  // 主手腰角换到电机输出轴，目标只乘一次传动比
         joint_multi_circle[i].total_angle = joint_rad[i];  // 保留供 Watch 观察
     }
 
@@ -355,7 +364,7 @@ static void arm_init(arm_control_t *init)
      vTaskDelay(motor_time);
      DMM_enable_motor_mode(CAN_joint4_MOTOR_ID,MIT_MODE);
 		 vTaskDelay(motor_time);
-		 DMM_enable_motor_mode(CAN_jiazhua_MOTOR_ID,MIT_MODE); 
+     // 夹爪由 joint_task 管理，无力档不在此处使能。
 		 vTaskDelay(motor_time);
     //初始化电机模式
     init->arm_j1_motor.arm_motor_mode = init->arm_j1_motor.last_arm_motor_mode = ARM_MOTOR_RAW;
@@ -686,6 +695,28 @@ static void DM_joint_relative_angle_limit(DM_Motor_t *arm_motor, fp32 joint_angl
     }
     custom_hold_latched[idx] = 0U;      /* 在线：解除锁定 */
 
+    /* J1 进档或重连时若实际位置已在工作区外，直接限幅会跳到远处边界。
+       此时位置目标取反馈值，等起点进入范围再取基准。正常跟随时的超调仍由原限位处理。 */
+    if (idx == 0U)
+    {
+        const fp32 low = arm_motor->min_relative_angle;
+        const fp32 high = arm_motor->max_relative_angle;
+        const uint8_t old_outside = (arm_motor->relative_angle_set < low ||
+                                     arm_motor->relative_angle_set > high);
+        if (old_outside || (arm_behaviour == ARM_CUSTOM_ANGLE && custom_track_state[0] == 0U))
+        {
+            if (arm_motor->relative_angle < low || arm_motor->relative_angle > high)
+            {
+                arm_motor->relative_angle_set = arm_motor->relative_angle;
+                custom_track_state[0] = 0U;
+                arm_follow_note(0U, FOLLOW_J1_OUTSIDE);
+                return;
+            }
+            if (old_outside)
+                arm_motor->relative_angle_set = arm_motor->relative_angle;
+        }
+    }
+
     if (idx == 2U)
     {
         static uint8_t needs_rebase = 1U;
@@ -804,6 +835,10 @@ static void Arm_feedback_update(arm_control_t *feedback_update)
     static uint16_t re_enable_tick = 0;
     uint8_t do_re_enable = 0;
     if (++re_enable_tick >= 50) { re_enable_tick = 0; do_re_enable = 1; }
+
+    // 夹爪开合标定直接使用电机 pos，没有额外零点偏移。
+    feedback_update->arm_jiazhua_motor.relative_angle = feedback_update->arm_jiazhua_motor.arm_motor_measure->pos;
+    feedback_update->arm_jiazhua_motor.motor_gyro = feedback_update->arm_jiazhua_motor.arm_motor_measure->vel;
 
     //机械臂数据更新
 #if JOINT1_TURN
@@ -924,6 +959,12 @@ static void arm_mode_change_control_transit(arm_control_t *arm_mode_change)
 	else if (arm_mode_change->arm_j1_motor.last_arm_motor_mode != ARM_MOTOR_ENCONDE && arm_mode_change->arm_j1_motor.arm_motor_mode == ARM_MOTOR_ENCONDE)
     {
         arm_mode_change->arm_j1_motor.relative_angle_set = arm_mode_change->arm_j1_motor.relative_angle;
+    }
+    /* 即使主手离线时切到无力档，重新接管 J1 也要从最新位置检查工作区。 */
+    if (arm_mode_change->arm_j1_motor.arm_motor_mode == ARM_MOTOR_RAW)
+    {
+        custom_track_state[0] = 0U;
+        custom_hold_latched[0] = 0U;
     }
     arm_mode_change->arm_j1_motor.last_arm_motor_mode = arm_mode_change->arm_j1_motor.arm_motor_mode;
 
