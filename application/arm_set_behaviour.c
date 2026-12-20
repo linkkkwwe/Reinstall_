@@ -79,7 +79,7 @@ void Arm_behaviour_set(arm_control_t *arm_set_struct)
     if (first_init)
     {
         /* 上电默认无力，随后按拨杆和按键选择模式。 */
-        arm_behaviour = ARM_ZERO_FORCE;
+        arm_behaviour =  ARM_CUSTOM_ANGLE;
         first_init = 0;
     }
 

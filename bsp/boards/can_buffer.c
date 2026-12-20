@@ -119,13 +119,12 @@ uint8_t CAN_TxBuf_Process(CAN_HandleTypeDef *hcan, CAN_RingBuf_t *tx_buf) {
             frame.std_id == CAN_joint3_MOTOR_ID + MIT_MODE;
         const uint8_t is_grip = hcan == &hcan1 &&
             frame.std_id == CAN_jiazhua_MOTOR_ID + MIT_MODE;
-        static const uint8_t disable_cmd[8] = {0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFD};
-
-        /* 切回无力时丢弃已排队的夹爪使能和位置帧，只允许失能帧通过。
-           0x7FF 的只读反馈请求不受影响。J3 保留原来的故障锁定。 */
+        /* 与 DMM_mit_ctrl(ID, 0, 0, 0, 0, 0) 的 MIT 编码一致。
+           无力档丢弃旧的夹持和使能帧，允许零输出通过。读反馈请求使用独立 ID。 */
+        static const uint8_t neutral_cmd[8] = {0x7F,0xFF,0x7F,0xF0,0x00,0x00,0x07,0xFF};
         if ((is_joint3 && !DMM_J3_AllowTx(frame.data, frame.len)) ||
             (is_grip && arm_behaviour == ARM_ZERO_FORCE &&
-             (frame.len != 8U || memcmp(frame.data, disable_cmd, 8U) != 0)))
+             (frame.len != 8U || memcmp(frame.data, neutral_cmd, 8U) != 0)))
         {
             CAN_RingBuf_Read(tx_buf, &frame);
             continue;

@@ -64,7 +64,7 @@ const DMMotor_Params_t dmmotor_params_table[] = {
     },
     [DMJIAZHUAN_ID] = { // 夹爪 DM-J4340（实测 P±12.5/V±10/T±28，与表一致）
                         // 夹持力不再靠 T 量程限制（tor 恒 0），靠 kp 与目标余量控制
-    	  .P_MIN = -12.5f,
+    	        .P_MIN = -12.5f,
 				.P_MAX = 12.5f,
 				.V_MIN = -10.0f,
 				.V_MAX = 10.0f,

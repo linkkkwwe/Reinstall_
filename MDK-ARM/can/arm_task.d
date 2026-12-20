@@ -47,6 +47,7 @@ can\arm_task.o: ..\application\remote_control.h
 can\arm_task.o: ..\application\arm_control.h
 can\arm_task.o: ..\application\CAN_receive.h
 can\arm_task.o: E:\keil\ARM\ARMCC\Bin\..\include\stdbool.h
+can\arm_task.o: ..\application\arm_gravity_comp.h
 can\arm_task.o: ../Middlewares/Third_Party/FreeRTOS/Source/CMSIS_RTOS/cmsis_os.h
 can\arm_task.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/FreeRTOS.h
 can\arm_task.o: ../Inc/FreeRTOSConfig.h

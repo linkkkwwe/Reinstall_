@@ -56,7 +56,7 @@ fp32 JOINT4_DM6220_TOR = 0.0f;
 fp32 JOINT1_CONTORL_KP = 15.0f;//J1=4310(10Nm)：腰部回转，15 足够
 fp32 JOINT1_CONTORL_KD = 0.8f;//4310 阻尼
 fp32 JOINT1_CONTORL_TOR =0.0f;
-fp32 JOINT2_CONTORL_KP = 10.0f;//J2=4340(28Nm/V10)：同KP出力是4310的2.8倍，降到10防堵转过温
+fp32 JOINT2_CONTORL_KP = 13.0f;//J2=4340(28Nm/V10)：同KP出力是4310的2.8倍，降到10防堵转过温
 fp32 JOINT2_CONTORL_KD = 1.2f;//4340阻尼
 fp32 JOINT2_CONTORL_TOR =0.0f;
 fp32 JOINT3_CONTORL_KP = 10.0f;//J3=4340(28Nm/V10)：与J2同档，兼顾跟随与不过温
@@ -91,12 +91,12 @@ arm_control_t arm_control;
 //Arm_Joint arm_joint_behavour_set;	 
 Joint_angle joint_angle_set;		
 
-// 做法：目标每周期(2ms)只允许向读数靠近 CUSTOM_TARGET_SLEW_STEP——
-
 // 每个关节的跟随状态：0=未进档(需取基准) 1=过渡期(慢速滑向旋钮位置) 2=跟随期(直接跟)
 static uint8_t custom_track_state[4] = {0, 0, 0, 0};
 // 离线保持标志：1=已把目标定格在断线处（防止每周期跟实际位置导致失力下垂）
 static uint8_t custom_hold_latched[4] = {0, 0, 0, 0};
+
+static fp32 custom_ramp_step[4];  // 各轴过渡期步长，每次进档或重新上线时从起步值开始
 
 /* 只供 Keil Watch 观察，arm_follow_diag[0..3] 对应 J1..J4。
    reason 记录本周期的主手目标处理分支，不代表电机已执行。
@@ -122,6 +122,7 @@ typedef struct
     uint32_t offline_count;  // 含上电未收到主手帧时的首次等待
     uint32_t limit_count;
     fp32 gap;                // 主手角 - 实臂相对角，rad
+    int16_t raw_ecd;         // 主手报文的有符号计数，按实臂 J1~J4 排列
     fp32 last_align_gap;     // 最近一次开始等待对齐时的差值
 } arm_follow_diag_t;
 
@@ -145,11 +146,11 @@ static void arm_follow_note(uint8_t idx, arm_follow_reason_t reason)
     diag->reason = reason;
 }
 
-// 过渡期目标每 2 ms 最多走 0.001 rad，约 0.5 rad/s。
+/* 2 ms 周期。进档仍以 0.5 rad/s 起步，约 300 ms 后可达 0.8 rad/s。
+   跟随期保留原目标步长，供快速操作。这里限制的是目标角变化，不代表电机实际转速。 */
 #define CUSTOM_TARGET_SLEW_STEP  0.001f
-// 跟随期速率：0.05 rad/2ms = 25 rad/s，人手拧旋钮永远碰不到这个上限，
-// 所以跟随期等效于"直接跟"；但仍保留限速，万一串口毛刺让读数瞬移，
-// 目标最多以 25 rad/s 追，不会瞬间冲出去。
+#define CUSTOM_RAMP_STEP_MAX     0.0016f
+#define CUSTOM_RAMP_STEP_INC     0.000004f
 #define CUSTOM_TARGET_SLEW_FAST  0.05f
 // 距目标小于这个值(约 3 度)就认为过渡完成，切入跟随期。
 #define CUSTOM_ALIGN_BAND        0.05f
@@ -288,8 +289,34 @@ static const int8_t joint_dir[4] = {JOINT1_DIR, JOINT2_DIR, JOINT3_DIR, JOINT4_D
 #define ECD_MAX 4096
 #define ECD_HALF (ECD_MAX / 2)
 
-//static uint16_t last_arm_reset_state = 0;
+/* 主手行程按实臂下限、上限的顺序填写，单位为串口有符号计数。
+   两端相同表示该轴尚未标定，沿用原角度换算。不能把上线姿态当成零点。 */
+typedef struct
+{
+    int16_t at_min;
+    int16_t at_max;
+} hand_range_t;
 
+/* 主手实测 pos 从零点端到另一端，按 DMA_CAN 的零偏和向零取整换算。
+   肩 ID2  -2.99401093 -> -6.83852148 rad，计数  0 -> -2507，零点端对应实臂上限。
+   肘 ID1  -1.31475544 -> -6.36739922 rad，计数 -5 -> -3299，零点端对应实臂下限。
+   修改主手 Joint_1/2_Zero_angle 后要重新换算这里的计数。 */
+static const hand_range_t hand_j2 = { -2507, 0 };
+static const hand_range_t hand_j3 = { -5, -3299 };
+
+static fp32 hand_to_joint(int16_t raw, const hand_range_t *range,
+                          const DM_Motor_t *motor, int8_t old_dir)
+{
+    const int32_t span = (int32_t)range->at_max - range->at_min;
+    if (span == 0)
+        return (fp32)raw * MOTOR_ECD_TO_RAD * old_dir;
+
+    /* 端点顺序已包含方向，J3 不再额外取负。保留超出行程的差值供对齐检查，
+       真正下发前仍由 DM_joint_relative_angle_limit 统一做斜坡和限位。 */
+    const fp32 fraction = (fp32)(raw - range->at_min) / (fp32)span;
+    return motor->min_relative_angle +
+           fraction * (motor->max_relative_angle - motor->min_relative_angle);
+}
 
 static void get_arm_control_data(arm_control_t *get_data) {
     if (get_data == NULL || get_data->arm_ctrl == NULL) return;
@@ -311,12 +338,13 @@ static void get_arm_control_data(arm_control_t *get_data) {
     };
 
     fp32 joint_rad[4];
+    joint_rad[0] = raw_ecd[0] * MOTOR_ECD_TO_RAD * joint_dir[0] * ARM_J1_BELT_RATIO;
+    joint_rad[1] = hand_to_joint(raw_ecd[1], &hand_j2, &get_data->arm_j2_motor, joint_dir[1]);
+    joint_rad[2] = hand_to_joint(raw_ecd[2], &hand_j3, &get_data->arm_j3_motor, joint_dir[2]);
+    joint_rad[3] = (raw_ecd[3] - (fp32)ARM_HAND4_ZERO) * MOTOR_ECD_TO_RAD * joint_dir[3];
     for (uint8_t i = 0; i < 4; i++)
     {
-        fp32 ecd = (fp32)raw_ecd[i];
-        if (i == 3) ecd -= (fp32)ARM_HAND4_ZERO;   // J4 减主手出厂零位
-        joint_rad[i] = ecd * MOTOR_ECD_TO_RAD * joint_dir[i];
-        if (i == 0) joint_rad[0] *= ARM_J1_BELT_RATIO;  // 主手腰角换到电机输出轴，目标只乘一次传动比
+        arm_follow_diag[i].raw_ecd = raw_ecd[i];
         joint_multi_circle[i].total_angle = joint_rad[i];  // 保留供 Watch 观察
     }
 
@@ -760,6 +788,7 @@ static void DM_joint_relative_angle_limit(DM_Motor_t *arm_motor, fp32 joint_angl
             // 进档第一帧：把斜坡起点拉到当前实际位置（上一个模式可能被手掰过，
             // 留下的 relative_angle_set 不可信），然后进入过渡期，慢速滑向旋钮位置。
             arm_motor->relative_angle_set = arm_motor->relative_angle;
+            custom_ramp_step[idx] = CUSTOM_TARGET_SLEW_STEP;
             custom_track_state[idx] = 1;
         }
 
@@ -769,14 +798,24 @@ static void DM_joint_relative_angle_limit(DM_Motor_t *arm_motor, fp32 joint_angl
 
         if (custom_track_state[idx] == 1)
         {
-            // 过渡期：慢速滑，靠近到 CUSTOM_ALIGN_BAND 以内就切跟随期
-            if (new_target_angle > arm_motor->relative_angle_set + CUSTOM_TARGET_SLEW_STEP)
-                new_target_angle = arm_motor->relative_angle_set + CUSTOM_TARGET_SLEW_STEP;
-            else if (new_target_angle < arm_motor->relative_angle_set - CUSTOM_TARGET_SLEW_STEP)
-                new_target_angle = arm_motor->relative_angle_set - CUSTOM_TARGET_SLEW_STEP;
+            /* 主手超过限位时只能到达软限位。此时同时核对实际反馈，
+               避免目标卡在慢速过渡，也避免实臂尚未跟上就切快速跟随。 */
+            fp32 reachable = ctrl_angle;
+            if (reachable > arm_motor->max_relative_angle) reachable = arm_motor->max_relative_angle;
+            if (reachable < arm_motor->min_relative_angle) reachable = arm_motor->min_relative_angle;
 
-            if (new_target_angle > ctrl_angle - CUSTOM_ALIGN_BAND &&
-                new_target_angle < ctrl_angle + CUSTOM_ALIGN_BAND)
+            const fp32 step = custom_ramp_step[idx];
+            if (new_target_angle > arm_motor->relative_angle_set + step)
+                new_target_angle = arm_motor->relative_angle_set + step;
+            else if (new_target_angle < arm_motor->relative_angle_set - step)
+                new_target_angle = arm_motor->relative_angle_set - step;
+
+            custom_ramp_step[idx] = step + CUSTOM_RAMP_STEP_INC;
+            if (custom_ramp_step[idx] > CUSTOM_RAMP_STEP_MAX)
+                custom_ramp_step[idx] = CUSTOM_RAMP_STEP_MAX;
+
+            if (fabsf(new_target_angle - reachable) < CUSTOM_ALIGN_BAND &&
+                (reachable == ctrl_angle || fabsf(arm_motor->relative_angle - reachable) < CUSTOM_ALIGN_BAND))
                 custom_track_state[idx] = 2;
         }
         else

@@ -29,6 +29,7 @@
 "can\remote_control.o"
 "can\arm_control.o"
 "can\arm_task.o"
+"can\arm_gravity_comp.o"
 "can\arm_set_behaviour.o"
 "can\chassic_task.o"
 "can\chassic_behaviour.o"

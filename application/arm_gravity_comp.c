@@ -13,7 +13,7 @@ volatile uint32_t ARM_GRAVITY_ENABLE = 1U;
  * 修改参数前将开关写 0，等补偿退到零。关闭补偿不会关闭位置环。
  * 幅值有正负号，单位 N·m。相位以固定编码器零位为基准，单位 rad。
  * 当输入角等于相位时，对应项的力矩等于负的幅值。
- * 2026-12-18 六组静态样本拟合，默认关闭。实际输出受下方每轴限幅约束。
+ * 2026-12-18 六组静态样本拟合，默认开启。实际输出受下方每轴限幅约束。
  */
 volatile float GRAV_A_J2      = 2.492756f; /* 大臂重量在 J2 上的补偿幅值。 */
 volatile float GRAV_PHI_J2    = -0.438697f; /* 大臂项相位，作用于 J2 相对角。 */
@@ -23,10 +23,15 @@ volatile float GRAV_A_J3      = 1.160198f; /* 小臂及末端负载在 J3 上的补偿幅值。
 volatile float GRAV_PHI_J3    = -0.851264f; /* 小臂项在 J3 上的相位，作用于小臂合成角。 */
 volatile float GRAV_ELBOW_DIR = 1.0f; /* 小臂合成角的方向系数，只接受 +1 或 -1。 */
 
-#define MAX_COMP_NM        1.0f  /* 每轴的新增补偿上限，单位 N·m。 */
-#define SLEW_NM_PER_MS     0.0005f /* 常规力矩变化上限，等于 0.5 N·m/s。 */
+/* 六组静态姿态的模型峰值为肩 3.112904、肘 1.160155 N·m，向上取到 0.01 N·m。
+   保持原加力速率。快速换姿时先卸掉旧方向的补偿，再向新方向加力。 */
+#define J2_MAX_COMP_NM      3.12f
+#define J3_MAX_COMP_NM      1.17f
+#define J2_RISE_NM_PER_MS   0.002f
+#define J3_RISE_NM_PER_MS   0.001f
+#define RELEASE_RATIO       3.0f  /* 减力的速率是加力的 3 倍 */
 #define MAX_STEP_MS        2U    /* 任务延迟后每次最多按 2 ms 计算步长，避免追赶式跳变。 */
-#define LIMIT_TAPER_RAD    0.10f /* 距软件限位 0.10 rad 内收紧朝限位的力矩上限。 */
+#define LIMIT_NM_PER_RAD   10.0f /* 保留原限位附近的力矩斜率，肩距端点 0.312 rad、肘 0.117 rad 内收紧。 */
 
 static ArmGravityTorque output; /* 上次返回的力矩，供本次限斜率使用。 */
 static uint32_t last_update_ms; /* 上次更新或清零时的 HAL 毫秒计数。 */
@@ -40,7 +45,7 @@ static float clamp(float value, float low, float high)
     return value;
 }
 
-static float limit_torque(const ArmGravityJoint *joint, float torque_nm)
+static float limit_torque(const ArmGravityJoint *joint, float torque_nm, float max_nm)
 {
     /*
      * 把电机力矩正负换算为关节角增减方向，再选择对应一侧的软件限位。
@@ -50,8 +55,17 @@ static float limit_torque(const ArmGravityJoint *joint, float torque_nm)
     const float distance_rad = torque_nm * joint->motor_direction > 0.0f
         ? joint->max_angle_rad - joint->angle_rad
         : joint->angle_rad - joint->min_angle_rad;
-    const float limit_nm = MAX_COMP_NM * clamp(distance_rad / LIMIT_TAPER_RAD, 0.0f, 1.0f);
+    const float limit_nm = clamp(distance_rad * LIMIT_NM_PER_RAD, 0.0f, max_nm);
     return clamp(torque_nm, -limit_nm, limit_nm);
+}
+
+/* 换向时最多退到零，不能用快速卸力的斜率跨过零点向另一侧加力。 */
+static float slew_torque(float previous, float target, float rise_step)
+{
+    if (previous * target < 0.0f)
+        target = 0.0f;
+    const float step = fabsf(target) < fabsf(previous) ? rise_step * RELEASE_RATIO : rise_step;
+    return previous + clamp(target - previous, -step, step);
 }
 
 void ArmGravity_Reset(uint32_t now_ms)
@@ -114,8 +128,8 @@ ArmGravityTorque ArmGravity_Update(const ArmGravityJoint *j2, const ArmGravityJo
             return output;
         }
         /* 限制的是重力补偿目标。整个 MIT 输出还包含位置、速度反馈作用。 */
-        target_j2 = clamp(target_j2, -MAX_COMP_NM, MAX_COMP_NM);
-        target_j3 = clamp(target_j3, -MAX_COMP_NM, MAX_COMP_NM);
+        target_j2 = clamp(target_j2, -J2_MAX_COMP_NM, J2_MAX_COMP_NM);
+        target_j3 = clamp(target_j3, -J3_MAX_COMP_NM, J3_MAX_COMP_NM);
     }
 
     if (elapsed_ms > MAX_STEP_MS)
@@ -126,8 +140,9 @@ ArmGravityTorque ArmGravity_Update(const ArmGravityJoint *j2, const ArmGravityJo
      * 用上次输出做起点限制变化量，随后按当前角度再次限制朝限位的力矩。
      * 限位保护优先，因此临近限位时减小力矩的速度可超过常规斜率。
      */
-    const float step_nm = SLEW_NM_PER_MS * (float)elapsed_ms;
-    output.j2_nm = limit_torque(j2, output.j2_nm + clamp(target_j2 - output.j2_nm, -step_nm, step_nm));
-    output.j3_nm = limit_torque(j3, output.j3_nm + clamp(target_j3 - output.j3_nm, -step_nm, step_nm));
+    const float next_j2 = slew_torque(output.j2_nm, target_j2, J2_RISE_NM_PER_MS * elapsed_ms);
+    const float next_j3 = slew_torque(output.j3_nm, target_j3, J3_RISE_NM_PER_MS * elapsed_ms);
+    output.j2_nm = limit_torque(j2, next_j2, J2_MAX_COMP_NM);
+    output.j3_nm = limit_torque(j3, next_j3, J3_MAX_COMP_NM);
     return output;
 }

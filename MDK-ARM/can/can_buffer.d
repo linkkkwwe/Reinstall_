@@ -38,6 +38,15 @@ can\can_buffer.o: ../Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_tim.h
 can\can_buffer.o: ../Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_tim_ex.h
 can\can_buffer.o: ../Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_uart.h
 can\can_buffer.o: E:\keil\ARM\ARMCC\Bin\..\include\string.h
+can\can_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/FreeRTOS.h
+can\can_buffer.o: ../Inc/FreeRTOSConfig.h
+can\can_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/projdefs.h
+can\can_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/portable.h
+can\can_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/deprecated_definitions.h
+can\can_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/portable/RVDS/ARM_CM4F/portmacro.h
+can\can_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/mpu_wrappers.h
+can\can_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/task.h
+can\can_buffer.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/list.h
 can\can_buffer.o: ../application/CAN_receive.h
 can\can_buffer.o: ../application/arm_set_behaviour.h
 can\can_buffer.o: ../components/controller/pid.h
