@@ -79,7 +79,7 @@ void Arm_behaviour_set(arm_control_t *arm_set_struct)
     if (first_init)
     {
         /* 上电默认无力，随后按拨杆和按键选择模式。 */
-        arm_behaviour =  ARM_CUSTOM_ANGLE;
+        arm_behaviour = ARM_CUSTOM_ANGLE;
         first_init = 0;
     }
 
@@ -94,7 +94,7 @@ void Arm_behaviour_set(arm_control_t *arm_set_struct)
     // 注：DT7 手册附录与它自己的帧结构表对 s1/s2 的位定义相互矛盾，
     //     若实测拨反了，把下面 sw1 / sw2 对调即可。
     if (sw2 == RC_SW_UP)
-        arm_behaviour =  ARM_CUSTOM_ANGLE;
+        arm_behaviour =  ARM_ZERO_FORCE;
     else if (sw2 == RC_SW_DOWN)
         arm_behaviour = ARM_ZERO_FORCE;
     else if (sw1 == RC_SW_UP)

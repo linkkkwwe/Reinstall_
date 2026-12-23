@@ -22,6 +22,8 @@ uint8_t arm_ctrl_is_online(void)
  
 
 ARM_ctrl_t arm_ctrl;
+volatile uint32_t hand_load_sample;
+volatile uint8_t vofa_mail[16], vofa_link;
 
 // 双缓冲区接收（长度保持原有配置）
 static uint8_t arm_rx_buf[2][ARM_RX_BUF_NUM];
@@ -130,7 +132,7 @@ static void arm_to_rc(volatile const uint8_t *arm_buf, ARM_ctrl_t *arm_ctrl)
     }
 
    // 1. 帧头校验（0xA5）
-    if (arm_buf[0] != 0xA5)
+    if (arm_buf[0] != 0xA5 || arm_buf[1] != ARM_FRAME_DATA_LEN || arm_buf[2] != 0U)
     {
         return;
     }
@@ -173,7 +175,23 @@ static void arm_to_rc(volatile const uint8_t *arm_buf, ARM_ctrl_t *arm_ctrl)
 		arm_ctrl->joint_data.arm_reset  =rc_arm_data[5];
 
         /* 在线心跳：每收到一帧合法 0x0302 帧就刷新，供上层判断控制器是否离线 */
-        g_arm_ctrl_last_ms = HAL_GetTick();
+        /* data[12..13]。旧版主手发送 00 00，无法触发负载。 */
+        const uint32_t now = HAL_GetTick();
+        uint32_t epoch = hand_load_sample & 0xFFFFFF00U;
+        const uint8_t level = ((arm_buf[19] == 0xB0U || arm_buf[19] == 0xB1U) &&
+                               (arm_buf[19] ^ arm_buf[20]) == 0xFFU) ? arm_buf[19] : 0U;
+        if (!g_arm_ctrl_seen || now - g_arm_ctrl_last_ms >= ARM_CTRL_TIMEOUT_MS ||
+            (level == 0U && (hand_load_sample & 0xFFU) != 0U))
+            epoch += 256U;
+        hand_load_sample = epoch | level;
+        /* 仅在帧长、命令字和两级 CRC 均通过后提交。 */
+        vofa_link = (arm_buf[21] == 0xB6U || arm_buf[21] == 0xB7U);
+        if (arm_buf[21] == 0xB7U)
+        {
+            for (unsigned i=1; i<16; ++i) vofa_mail[i]=arm_buf[21+i];
+            vofa_mail[0]=0xB7U;
+        }
+        g_arm_ctrl_last_ms = now;
         g_arm_ctrl_seen = 1U;
 }
 

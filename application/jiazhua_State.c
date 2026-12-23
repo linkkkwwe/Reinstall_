@@ -3,13 +3,15 @@
 #include "arm_set_behaviour.h"
 #include "arm_control.h"
 #include "CAN_receive.h"
+#include "arm_gravity_comp.h"
+#include <math.h>
 
 extern arm_control_t arm_control;
 
 uint8_t gripper_state = JIAZHUA_INIT;
 /* 夹爪 ID 0x05 的实测绝对位置 pos，单位 rad。目标和限幅共用同一组端点。 */
-#define GRIPPER_MIN_ANGLE   (-2.0f)  /* 闭合原-1.95220089f */
-#define GRIPPER_MAX_ANGLE   (-1.03360844f)  /* 张开 */
+#define GRIPPER_MIN_ANGLE   (-1.9f)  /* 闭合原-1.95220089f */
+#define GRIPPER_MAX_ANGLE   (-0.858129501f)  /* 张开 */
 
 volatile fp32 open_angle  = GRIPPER_MAX_ANGLE;
 volatile fp32 close_angle = GRIPPER_MIN_ANGLE;
@@ -52,12 +54,70 @@ volatile uint8_t grip_pursue_target = 1U;
 
 static uint8_t closing;
 static uint8_t interrupted;
+static uint8_t ctrl_key_init;
+static uint32_t ctrl_epoch;
 
 static fp32 gripper_limit(fp32 pos)
 {
     if (pos < GRIPPER_MIN_ANGLE) return GRIPPER_MIN_ANGLE;
     if (pos > GRIPPER_MAX_ANGLE) return GRIPPER_MAX_ANGLE;
     return pos;
+}
+
+/* 每 10ms 跟踪 PB13 电平。首帧、重连、切档和故障恢复都必须先见松开。
+ * 人工确认只表示头部已夹好。低速且有闭合阻力仅用于排除空夹。 */
+static uint8_t load_key_armed, contact_samples, lost_samples;
+static uint32_t load_epoch, contact_count;
+static void load_cancel(void)
+{
+    arm_load.requested = arm_load.contact = 0U;
+    contact_samples = lost_samples = load_key_armed = 0U;
+}
+
+static void load_sample(uint32_t now, uint32_t count, fp32 gap, fp32 speed, fp32 tor)
+{
+    const uint32_t sample = hand_load_sample;
+    const uint8_t level = (uint8_t)sample;
+    const uint32_t epoch = sample >> 8;
+    if (load_epoch != epoch)
+    {
+        load_epoch = epoch;
+        load_cancel();
+    }
+    if (arm_behaviour != ARM_CUSTOM_ANGLE || !arm_ctrl_is_online() ||
+        (level != 0xB0U && level != 0xB1U) ||
+        !isfinite(gap) || !isfinite(speed) || !isfinite(tor))
+    {
+        load_cancel();
+        return;
+    }
+    arm_load.last_grip_ms = now;
+    if (count != contact_count)
+    {
+        contact_count = count;
+        if (gap >= 0.03f && speed < 0.15f && tor <= -0.35f)
+        {
+            if (contact_samples < 10U) ++contact_samples;
+        }
+        else contact_samples = 0U;
+        arm_load.contact = contact_samples >= 10U;
+        /* 夹到空合端或持续失去闭合阻力，禁止自动再次加载。 */
+        if (gap < 0.02f || fabsf(tor) < 0.15f)
+        {
+            if (lost_samples < 10U) ++lost_samples;
+            if (lost_samples >= 10U) arm_load.requested = 0U;
+        }
+        else lost_samples = 0U;
+    }
+    if (level == 0xB0U) load_key_armed = 1U;
+    else if (load_key_armed)
+    {
+        load_key_armed = 0U;
+        if (arm_load.requested) arm_load.requested = 0U;
+        else if (arm_load.contact && arm_load.ready && arm_load.ratio == 0.0f)
+            arm_load.requested = 1U;
+        else ++arm_load.rejected;
+    }
 }
 
 static void gripper_send(fp32 target, uint32_t now)
@@ -70,6 +130,7 @@ static void gripper_send(fp32 target, uint32_t now)
 
     if (gripper_state != JIAZHUA_CLOSE)
     {
+        load_cancel();
         closing = interrupted = 0U;
         grip_diag.assist = 0.0f;
         DMM_mit_ctrl(CAN_jiazhua_MOTOR_ID, target, 0, kp, JIAZHUA_DM4310_KD, 0);
@@ -85,6 +146,7 @@ static void gripper_send(fp32 target, uint32_t now)
     const fp32 tor = motor->tor;
     taskEXIT_CRITICAL();
     const fp32 gap = pos - target;
+    load_sample(now, count, gap, speed, tor);
 
     if (!closing)
     {
@@ -189,6 +251,13 @@ static void gripper_send(fp32 target, uint32_t now)
         ff = -GRIP_CLOSE_FF_NM;          /* 未到位恒定推力，跨过最后 0.01 rad */
     else
         ff = -GRIP_CLOSE_FF_NM * effort;
+    /* 原算法末段 KP 已达 50。附加夹持只加前馈和阻尼，
+       按位置项预算限制新增闭合力矩，避免大误差时继续叠加。 */
+    const fp32 load = arm_load.ratio;
+    fp32 extra = vofa_grip_nm * load;
+    const fp32 margin = 6.0f - (kp * fabsf(cmd - pos) + fabsf(ff));
+    if (extra > margin) extra = margin;
+    if (extra > 0.0f && tor > -6.0f) ff -= extra;
     grip_diag.reason = reason;
     grip_diag.no_progress = (reason == GRIP_HOLD_STALL);
     grip_diag.assist = effort;
@@ -198,7 +267,7 @@ static void gripper_send(fp32 target, uint32_t now)
     if (pos < grip_diag.nearest_pos) grip_diag.nearest_pos = pos;
     if (kp > grip_diag.peak_kp) grip_diag.peak_kp = kp;
     if (tor < grip_diag.min_tor) grip_diag.min_tor = tor;
-    DMM_mit_ctrl(CAN_jiazhua_MOTOR_ID, cmd, 0, kp, JIAZHUA_DM4310_KD, ff);
+    DMM_mit_ctrl(CAN_jiazhua_MOTOR_ID, cmd, 0, kp, JIAZHUA_DM4310_KD + 0.10f * load, ff);
 }
 
 void joint_task(void const *pvParameters)
@@ -215,6 +284,12 @@ void joint_task(void const *pvParameters)
 
         /* 无力档只撤销夹持力，不主动失能，也不在此档补使能。
            即使没有反馈也重复发零输出，覆盖上一条夹持目标。 */
+        if (!fresh || arm_can_diag.grip.status != 1U || arm_behaviour != ARM_CUSTOM_ANGLE ||
+            arm_control.Arm_rc_ctrl == NULL || !arm_ctrl_is_online())
+        {
+            load_cancel();
+            ctrl_key_init = 0U;
+        }
         if (arm_behaviour == ARM_ZERO_FORCE || arm_control.Arm_rc_ctrl == NULL)
         {
             if (closing) interrupted = 1U;
@@ -253,10 +328,12 @@ static void jiazhua_choose(volatile fp32 *add_angle)
     //   F1 端 Key_task() 是个自锁按键，值 0/1 放在帧内 JIAzhuan_state 字段里。
     //   这里做"变化沿"判断：按键状态每翻转一次，夹爪就在 开/合 之间切换一次，
     //   这样上电状态不确定、按键按住不放都不会出错。
-    if (arm_behaviour == ARM_CUSTOM_ANGLE && arm_control.arm_ctrl != NULL)
+    const uint8_t was_closed = gripper_state == JIAZHUA_CLOSE;
+    if (arm_behaviour == ARM_CUSTOM_ANGLE && arm_control.arm_ctrl != NULL && arm_ctrl_is_online())
     {
         static uint16_t last_ctrl_key = 0;
-        static uint8_t  ctrl_key_init  = 0;
+        const uint32_t epoch = hand_load_sample >> 8;
+        if (ctrl_epoch != epoch) { ctrl_epoch = epoch; ctrl_key_init = 0U; }
         uint16_t ctrl_key = arm_control.arm_ctrl->joint_data.JIAzhuan_state;
 
         if (!ctrl_key_init)
@@ -279,6 +356,11 @@ static void jiazhua_choose(volatile fp32 *add_angle)
         gripper_state = JIAZHUA_CLOSE;
     else if (key & KEY_PRESSED_OFFSET_B)
         gripper_state = JIAZHUA_INIT;
+
+    /* 负载中禁止误开。先支撑头部再按 PB13 卸载，斜坡归零后重新按 PB12。
+       PB12 翻转沿已消费，不能在卸载结束后补执行。无力档仍优先。 */
+    if (was_closed && (arm_load.requested || arm_load.ratio > 0.0f))
+        gripper_state = JIAZHUA_CLOSE;
 
     if (gripper_state == JIAZHUA_OPEN)
         *add_angle = open_angle;

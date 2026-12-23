@@ -26,11 +26,6 @@ void HAL_CAN_RxFifo0MsgPendingCallback(CAN_HandleTypeDef *hcan) {
         {
             return;
         }
-        if (hcan == &hcan1 && rx_header.StdId == CAN_joint3_REC_ID &&
-            rx_header.DLC == sizeof(frame.data) && (rx_data[0] & 0x0FU) == CAN_joint3_MOTOR_ID)
-        {
-            DMM_J3_LatchFault((uint8_t)(rx_data[0] >> 4));
-        }
         frame.rx_time_ms = HAL_GetTick();
         frame.std_id = rx_header.StdId;
         frame.len = rx_header.DLC;

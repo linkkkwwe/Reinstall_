@@ -122,9 +122,8 @@ uint8_t CAN_TxBuf_Process(CAN_HandleTypeDef *hcan, CAN_RingBuf_t *tx_buf) {
         /* 与 DMM_mit_ctrl(ID, 0, 0, 0, 0, 0) 的 MIT 编码一致。
            无力档丢弃旧的夹持和使能帧，允许零输出通过。读反馈请求使用独立 ID。 */
         static const uint8_t neutral_cmd[8] = {0x7F,0xFF,0x7F,0xF0,0x00,0x00,0x07,0xFF};
-        if ((is_joint3 && !DMM_J3_AllowTx(frame.data, frame.len)) ||
-            (is_grip && arm_behaviour == ARM_ZERO_FORCE &&
-             (frame.len != 8U || memcmp(frame.data, neutral_cmd, 8U) != 0)))
+        if (is_grip && arm_behaviour == ARM_ZERO_FORCE &&
+            (frame.len != 8U || memcmp(frame.data, neutral_cmd, 8U) != 0))
         {
             CAN_RingBuf_Read(tx_buf, &frame);
             continue;

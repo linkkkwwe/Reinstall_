@@ -60,3 +60,5 @@ can\jiazhua_state.o: ../Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_uart.h
 can\jiazhua_state.o: ..\application\DMMotor.h
 can\jiazhua_state.o: ..\application\DJIMotor.h
 can\jiazhua_state.o: ..\application\CAN_receive.h
+can\jiazhua_state.o: ..\application\arm_gravity_comp.h
+can\jiazhua_state.o: E:\keil\ARM\ARMCC\Bin\..\include\math.h

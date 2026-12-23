@@ -33,6 +33,15 @@ volatile float GRAV_ELBOW_DIR = 1.0f; /* 小臂合成角的方向系数，只接受 +1 或 -1。
 #define MAX_STEP_MS        2U    /* 任务延迟后每次最多按 2 ms 计算步长，避免追赶式跳变。 */
 #define LIMIT_NM_PER_RAD   10.0f /* 保留原限位附近的力矩斜率，肩距端点 0.312 rad、肘 0.117 rad 内收紧。 */
 
+/* 头部重心沿小臂延长线，沿用两段实测水平相位和电机符号。
+ * 只对新增的 1.8 kg 建模，原夹爪已经包含在空载拟合中。 */
+extern volatile float vofa_head_kg, vofa_gravity_scale;
+#define HEAD_WEIGHT_N   (vofa_head_kg * 9.81f)
+#define UPPER_M         0.140f
+#define HEAD_REACH_M    (0.175f + 0.085f)
+#define LOAD_J2_MAX_NM  10.2f
+#define LOAD_J3_MAX_NM  5.8f
+volatile ArmLoadDiag arm_load;
 static ArmGravityTorque output; /* 上次返回的力矩，供本次限斜率使用。 */
 static uint32_t last_update_ms; /* 上次更新或清零时的 HAL 毫秒计数。 */
 
@@ -71,6 +80,8 @@ static float slew_torque(float previous, float target, float rise_step)
 void ArmGravity_Reset(uint32_t now_ms)
 {
     /* 立即清除补偿及斜坡历史。再次开启时由零开始。 */
+    arm_load.requested = arm_load.ready = 0U;
+    arm_load.ratio = arm_load.j2_ff = arm_load.j3_ff = 0.0f;
     output.j2_nm = 0.0f;
     output.j3_nm = 0.0f;
     last_update_ms = now_ms;
@@ -92,6 +103,16 @@ ArmGravityTorque ArmGravity_Update(const ArmGravityJoint *j2, const ArmGravityJo
         ArmGravity_Reset(now_ms);
         return output;
     }
+
+    /* 负载开关由夹爪任务更新，任务停更、通信异常或禁止前馈时撤销。
+     * 一个周期最多推进 2ms，避免调度恢复后跳变。 */
+    if (elapsed_ms > MAX_STEP_MS) elapsed_ms = MAX_STEP_MS;
+    if (!controller_online || ARM_GRAVITY_ENABLE != 1U || !arm_load.ready ||
+        now_ms - arm_load.last_grip_ms > 100U)
+        arm_load.requested = 0U;
+    const float r = clamp(arm_load.ratio + elapsed_ms *
+        (arm_load.requested ? 0.0008f : -0.00125f), 0.0f, 1.0f);
+    arm_load.ratio = r;
 
     if (ARM_GRAVITY_ENABLE == 1U && controller_online)
     {
@@ -128,8 +149,12 @@ ArmGravityTorque ArmGravity_Update(const ArmGravityJoint *j2, const ArmGravityJo
             return output;
         }
         /* 限制的是重力补偿目标。整个 MIT 输出还包含位置、速度反馈作用。 */
-        target_j2 = clamp(target_j2, -J2_MAX_COMP_NM, J2_MAX_COMP_NM);
-        target_j3 = clamp(target_j3, -J3_MAX_COMP_NM, J3_MAX_COMP_NM);
+        target_j2 = clamp(target_j2 * vofa_gravity_scale, -J2_MAX_COMP_NM, J2_MAX_COMP_NM);
+        target_j3 = clamp(target_j3 * vofa_gravity_scale, -J3_MAX_COMP_NM, J3_MAX_COMP_NM);
+        /* J3 的反馈方向与相对角相反，远端项对两个电机的符号相反。 */
+        const float distal = HEAD_WEIGHT_N * HEAD_REACH_M * cosf(forearm_rad - phi_j3);
+        target_j2 += r * (distal - HEAD_WEIGHT_N * UPPER_M * cosf(j2->angle_rad - phi_j2));
+        target_j3 -= r * distal;
     }
 
     if (elapsed_ms > MAX_STEP_MS)
@@ -140,9 +165,12 @@ ArmGravityTorque ArmGravity_Update(const ArmGravityJoint *j2, const ArmGravityJo
      * 用上次输出做起点限制变化量，随后按当前角度再次限制朝限位的力矩。
      * 限位保护优先，因此临近限位时减小力矩的速度可超过常规斜率。
      */
-    const float next_j2 = slew_torque(output.j2_nm, target_j2, J2_RISE_NM_PER_MS * elapsed_ms);
-    const float next_j3 = slew_torque(output.j3_nm, target_j3, J3_RISE_NM_PER_MS * elapsed_ms);
-    output.j2_nm = limit_torque(j2, next_j2, J2_MAX_COMP_NM);
-    output.j3_nm = limit_torque(j3, next_j3, J3_MAX_COMP_NM);
+    const float next_j2 = slew_torque(output.j2_nm, target_j2, (J2_RISE_NM_PER_MS + 0.006f * r) * elapsed_ms);
+    const float next_j3 = slew_torque(output.j3_nm, target_j3, (J3_RISE_NM_PER_MS + 0.004f * r) * elapsed_ms);
+    /* 原限位方向衰减仍然生效。总上限随载荷系数恢复空载值。 */
+    output.j2_nm = limit_torque(j2, next_j2, J2_MAX_COMP_NM + r * (LOAD_J2_MAX_NM - J2_MAX_COMP_NM));
+    output.j3_nm = limit_torque(j3, next_j3, J3_MAX_COMP_NM + r * (LOAD_J3_MAX_NM - J3_MAX_COMP_NM));
+    arm_load.j2_ff = output.j2_nm;
+    arm_load.j3_ff = output.j3_nm;
     return output;
 }

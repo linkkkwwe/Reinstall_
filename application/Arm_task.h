@@ -35,7 +35,7 @@ extern arm_control_t arm_control;
 //*自定义控制器宏定义*//
 /* J1 底座：车头方向为相对角 0，当前零点取 DMMotor_joint1.pos (rad)。
    机械行程和传动比未变时，只需更新下面的车头读数。 */
-#define JOINT1_ZERO_RAD      1.38609123f    // 2026-12-18 朝车头
+#define JOINT1_ZERO_RAD     (-1.96478939f)  // 朝车头
 
 /* 12-17 同一轮测得的负端、正端和车头读数，仅用来计算相对角范围。
    不能用新零点减旧端点。重新标定行程时这三个值应一起更新。
@@ -68,7 +68,6 @@ extern arm_control_t arm_control;
 #define JOINT4_MIN_RAD  (-2.0f*PI - 0.18806744f)
 #define ARM_MARGIN_RAD   0.040f   // 软限位内缩余量
 #define ARM_MARGIN_J23_RAD 0.040f   // arm_offset_init 只内缩一次，J2 零点指令停在端点内 0.04 rad
-#define ARM_HAND4_ZERO   2350      // 主手第三路(joint3_ecd)对应 J4 的出厂零位计数
 #define ARM_ALIGN_GAP_RAD 11.0f    // 进档前比较主手角与实臂相对角，二者均保留圈数，单位 rad
 
 #ifndef CLAMP  //判断是否超出最大值最小值，限幅

@@ -1,5 +1,7 @@
 #include "Arm_task.h"
 #include "arm_gravity_comp.h"
+#include "usart.h"
+#include "Calc_CRC.h"
 #include "main.h"
 #include "cmsis_os.h"
 #include "user_lib.h"
@@ -183,9 +185,125 @@ static ArmGravityTorque arm_gravity_update(const arm_control_t *arm, uint32_t no
         (uint32_t)(now_ms - CAN_GetArmGravityFeedbackTime(CAN_joint3_MOTOR_ID)) <= ARM_GRAVITY_FEEDBACK_TIMEOUT_MS &&
         DMM_J3_FeedbackReady();
 
-    return ArmGravity_Update(&j2, &j3, arm_ctrl_is_online(), feedback_ready, now_ms);
+    /* 仅主手正常跟随、反馈有效时可确认负载。拒绝在接入斜坡中增益。 */
+    const uint8_t online = arm_ctrl_is_online();
+    arm_load.ready = online && feedback_ready && ARM_GRAVITY_ENABLE == 1U &&
+        arm_behaviour == ARM_CUSTOM_ANGLE && custom_track_state[1] == 2U &&
+        custom_track_state[2] == 2U;
+    return ArmGravity_Update(&j2, &j3, online, feedback_ready, now_ms);
 }
 
+
+/* VOFA+ 在线调参。前四项为空载值，后四项为有载值，PB13 平滑插值。
+ * 各参数的上下界和每 2ms 最大步长集中在这里。 */
+volatile float vofa_gravity_scale=1.0f, vofa_head_kg=1.80f, vofa_grip_nm=0.45f;
+static float lp2=17.0f,ld2=1.5f,lp3=13.0f,ld3=1.25f;
+typedef struct {
+    const char *key;
+    volatile float *value;
+    float initial, low, high, step, goal;
+} TuneParam;
+#define PARAM(key,v,d,l,h,s) {key,&v,d,l,h,s,d}
+static TuneParam tune[]={
+    PARAM("P2",JOINT2_CONTORL_KP,13,9,17,0.015f),
+    PARAM("D2",JOINT2_CONTORL_KD,1.2f,0.8f,1.8f,0.002f),
+    PARAM("P3",JOINT3_CONTORL_KP,10,7,13,0.015f),
+    PARAM("D3",JOINT3_CONTORL_KD,1,0.7f,1.5f,0.002f),
+    PARAM("LP2",lp2,17,13,20,0.015f),
+    PARAM("LD2",ld2,1.5f,1,2,0.002f),
+    PARAM("LP3",lp3,13,10,16,0.015f),
+    PARAM("LD3",ld3,1.25f,0.9f,1.8f,0.002f),
+    PARAM("G",vofa_gravity_scale,1,0.8f,1.10f,0.0005f),
+    PARAM("M",vofa_head_kg,1.80f,1.4f,1.8f,0.001f),
+    PARAM("F",vofa_grip_nm,0.45f,0,0.45f,0.001f)
+};
+#undef PARAM
+#define N_TUNE (sizeof(tune)/sizeof(tune[0]))
+static int tune_ack;
+static uint8_t tune_seq;
+/* 仅接受完整的正十进制文本，最多 3 位小数，越界不执行。 */
+static int tune_set(char *s)
+{
+    if (!strcmp(s,"RESET"))
+    {
+        for (unsigned i=0;i<N_TUNE;i++) tune[i].goal=tune[i].initial;
+        return 99;
+    }
+    char *p=strchr(s,'=');
+    if (!p || p==s) return -1;
+    *p++=0;
+    if (*p<'0'||*p>'9') return -1;
+    unsigned v=0, scale=1;
+    uint8_t point=0;
+    for (;*p;p++)
+    {
+        if (*p=='.' && !point && p[1]) {point=1;continue;}
+        if (*p<'0'||*p>'9'||v>100000U||scale>=1000U) return -1;
+        v=v*10U+(*p-'0');
+        if (point) scale*=10U;
+    }
+    const float x=(float)v/(float)scale;
+    for (unsigned i=0;i<N_TUNE;i++)
+        if (!strcmp(s,tune[i].key))
+        {
+            if (x<tune[i].low || x>tune[i].high) return -2;
+            tune[i].goal=x;
+            return (int)i+1;
+        }
+    return -1;
+}
+static void tune_step(void)
+{
+    static uint32_t last;
+    uint8_t b[16];
+    if (vofa_mail[0])
+    {
+        taskENTER_CRITICAL();
+        for (unsigned i=0;i<16;i++) b[i]=vofa_mail[i];
+        vofa_mail[0]=0U;
+        taskEXIT_CRITICAL();
+        uint32_t now=HAL_GetTick();
+        if (arm_ctrl_is_online() && (!tune_ack || b[1]!=tune_seq || now-last>100U))
+        {
+            tune_seq=b[1]; last=now;
+            tune_ack=b[15] ? -1 : tune_set((char *)&b[2]);
+        }
+    }
+    for (unsigned i=0;i<N_TUNE;i++)
+    {
+        TuneParam *t=&tune[i];
+        float val=*t->value, diff=t->goal-val;
+        *t->value=diff>t->step ? val+t->step : diff < -t->step ? val-t->step : t->goal;
+    }
+}
+
+/* 回传只占 USART1 的 TX，50 Hz，忙则跳过。主手验完 CRC 再转 JustFloat。 */
+static void tune_plot(uint32_t now)
+{
+    static uint32_t last;
+    static uint8_t packet[116];
+    float v[28];
+    const DM_Motor_t *a=&arm_control.arm_j2_motor,*b=&arm_control.arm_j3_motor;
+    if (!vofa_link || now-last<20U || huart1.gState!=HAL_UART_STATE_READY || !arm_ctrl_is_online()) return;
+    last=now;
+    v[0]=a->relative_angle_set; v[1]=a->relative_angle;
+    v[2]=b->relative_angle_set; v[3]=b->relative_angle;
+    v[4]=a->arm_motor_measure->tor; v[5]=b->arm_motor_measure->tor;
+    v[6]=arm_load.j2_ff; v[7]=arm_load.j3_ff;
+    v[8]=a->motor_gyro; v[9]=b->motor_gyro;
+    v[10]=a->arm_motor_measure->T_Rotor; v[11]=b->arm_motor_measure->T_Rotor;
+    v[12]=arm_load.ratio; v[13]=get_DM_jiazhuan_motor_measure_point()->tor;
+    v[14]=(float)tune_seq; v[15]=(float)tune_ack;
+    for (unsigned i=0;i<N_TUNE;i++) v[16+i]=*tune[i].value;
+    v[27]=(float)((now-CAN_GetArmGravityFeedbackTime(CAN_joint2_MOTOR_ID)<=100U &&
+                   a->arm_motor_measure->err==1U ? 1:0) |
+                  (now-CAN_GetArmGravityFeedbackTime(CAN_joint3_MOTOR_ID)<=100U &&
+                   b->arm_motor_measure->err==1U ? 2:0));
+    packet[0]=0x5A;packet[1]=0xD3;
+    memcpy(packet+2,v,sizeof(v));
+    Append_CRC16_Check_Sum(packet,sizeof(packet));
+    (void)HAL_UART_Transmit_DMA(&huart1,packet,sizeof(packet));
+}
 
 void arm_task(void const *pvParameters)
 {
@@ -203,7 +321,8 @@ void arm_task(void const *pvParameters)
 	while(1)
 	{
         // CAN 收发队列只由 can_process_task 消费，避免同时出队。
-	      arm_set_mode(&arm_control);//给结构设置模式
+	      tune_step();
+        arm_set_mode(&arm_control);//给结构设置模式
 		    arm_mode_change_control_transit(&arm_control);//改变模式时需要确保不会出现错误
 	      Arm_feedback_update(&arm_control);//反馈更新的值
 	      get_arm_control_data(&arm_control); // 解析最新数据，生成 joint_angle_set 目标角度
@@ -255,17 +374,20 @@ void arm_task(void const *pvParameters)
 				/* 反馈未就绪(err==0)时不加刚度：上电时 pos 还是 0，relative 是错的，
 				   直接给 kp 会让电机按错误目标猛抽（还可能堵转过温）。err==1 才闭环。 */
 				fp32 kp1 = (arm_control.arm_j1_motor.arm_motor_measure->err != 0) ? JOINT1_CONTORL_KP : 0.0f;
-				fp32 kp2 = (arm_control.arm_j2_motor.arm_motor_measure->err != 0) ? JOINT2_CONTORL_KP : 0.0f;
-				fp32 kp3 = (arm_control.arm_j3_motor.arm_motor_measure->err == 1) ? JOINT3_CONTORL_KP : 0.0f;
+				/* 只在确认有负载后提高肩肘刚度、阻尼，空载保留原调参。 */
+                const fp32 load = arm_load.ratio;
+                fp32 kp2 = (arm_control.arm_j2_motor.arm_motor_measure->err == 1) ? (JOINT2_CONTORL_KP + (lp2 - JOINT2_CONTORL_KP) * load) : 0.0f;
+				fp32 kp3 = (arm_control.arm_j3_motor.arm_motor_measure->err == 1) ? (JOINT3_CONTORL_KP + (lp3 - JOINT3_CONTORL_KP) * load) : 0.0f;
 				fp32 kp4 = (arm_control.arm_j4_motor.arm_motor_measure->err != 0) ? JOINT4_CONTORL_KP : 0.0f;
 				DMM_mit_ctrl(CAN_joint1_MOTOR_ID,j1_can_set_current, 0,kp1,  JOINT1_CONTORL_KD, JOINT1_CONTORL_TOR);
 				/* J2、J3 只用标定后的重力前馈。补偿退到零后，位置和速度环仍在工作。 */
-				DMM_mit_ctrl(CAN_joint2_MOTOR_ID, j2_can_set_current, 0, kp2,  JOINT2_CONTORL_KD, gravity.j2_nm);
-				DMM_mit_ctrl(CAN_joint3_MOTOR_ID, j3_can_set_current, 0, kp3,  JOINT3_CONTORL_KD, gravity.j3_nm);
+				DMM_mit_ctrl(CAN_joint2_MOTOR_ID, j2_can_set_current, 0, kp2,  JOINT2_CONTORL_KD + (ld2 - JOINT2_CONTORL_KD) * load, gravity.j2_nm);
+				DMM_mit_ctrl(CAN_joint3_MOTOR_ID, j3_can_set_current, 0, kp3,  JOINT3_CONTORL_KD + (ld3 - JOINT3_CONTORL_KD) * load, gravity.j3_nm);
 				DMM_mit_ctrl(CAN_joint4_MOTOR_ID, j4_can_set_current, 0, kp4,  JOINT4_CONTORL_KD, JOINT4_CONTORL_TOR);
 			}
 
-		   vTaskDelayUntil(&xLastWakeTime, xFrequency);
+		   tune_plot(HAL_GetTick());
+           vTaskDelayUntil(&xLastWakeTime, xFrequency);
 
    
    }
@@ -341,7 +463,7 @@ static void get_arm_control_data(arm_control_t *get_data) {
     joint_rad[0] = raw_ecd[0] * MOTOR_ECD_TO_RAD * joint_dir[0] * ARM_J1_BELT_RATIO;
     joint_rad[1] = hand_to_joint(raw_ecd[1], &hand_j2, &get_data->arm_j2_motor, joint_dir[1]);
     joint_rad[2] = hand_to_joint(raw_ecd[2], &hand_j3, &get_data->arm_j3_motor, joint_dir[2]);
-    joint_rad[3] = (raw_ecd[3] - (fp32)ARM_HAND4_ZERO) * MOTOR_ECD_TO_RAD * joint_dir[3];
+    joint_rad[3] = raw_ecd[3] * MOTOR_ECD_TO_RAD * joint_dir[3];
     for (uint8_t i = 0; i < 4; i++)
     {
         arm_follow_diag[i].raw_ecd = raw_ecd[i];

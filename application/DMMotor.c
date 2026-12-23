@@ -113,26 +113,8 @@ void DMM_J3_RecordFeedback(uint8_t status)
 
 uint8_t DMM_J3_FeedbackReady(void)
 {
-    const uint32_t last_feedback = g_dm_j3_diag.last_feedback_ms;
-    return g_dm_j3_diag.latched_fault == 0U &&
-           g_dm_j3_diag.feedback_count != 0U &&
-           g_dm_j3_diag.status == J3_STATUS_ENABLED &&
-           (uint32_t)(HAL_GetTick() - last_feedback) <= J3_FEEDBACK_TIMEOUT_MS;
-}
-
-static void j3_poll_feedback(void)
-{
-    static uint32_t last_poll_ms;
-    const uint32_t now = HAL_GetTick();
-    if (g_dm_j3_diag.latched_fault == 0U &&
-        (g_dm_j3_diag.poll_requests == 0U ||
-         (uint32_t)(now - last_poll_ms) >= J3_FEEDBACK_POLL_MS))
-    {
-        /* 复用旧驱动的只读反馈请求，等待反馈期间不发送 MIT 运动指令。 */
-        last_poll_ms = now;
-        g_dm_j3_diag.poll_requests++;
-        read_motor_ctrl_fbdata(CAN_joint3_MOTOR_ID);
-    }
+    /* J3 与 J2/J4 走同一路径：不再以反馈龄拦截 MIT 命令。诊断变量仍保留供 Watch 观察。 */
+    return 1U;
 }
 
 static uint8_t is_special_command(const uint8_t data[8])
@@ -173,10 +155,6 @@ void DMM_J3_RecordMailbox(const uint8_t data[8])
 
 // -------------------------- 模式控制函数 --------------------------
 void DMM_enable_motor_mode(uint16_t motor_id, uint16_t mode_id) {
-    if (motor_id == CAN_joint3_MOTOR_ID && g_dm_j3_diag.latched_fault != 0U)
-    {
-        return;
-    }
     uint8_t data[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC};
     uint16_t id = motor_id + mode_id;
     canx_send_data(&DMMotor_CAN, id, data, 8);
@@ -203,12 +181,6 @@ void DMM_mit_ctrl(uint16_t motor_id, float pos, float vel, float kp, float kd, f
     // 获取当前电机参数
     const DMMotor_Params_t* params = get_motor_params(motor_id);
     if (params == NULL) return;
-    if (motor_id == CAN_joint3_MOTOR_ID && !DMM_J3_FeedbackReady())
-    {
-        j3_poll_feedback();
-        return;
-    }
-
     pos_tmp = float_to_uint(pos, params->P_MIN, params->P_MAX, 16);
     vel_tmp = float_to_uint(vel, params->V_MIN, params->V_MAX, 12);
     tor_tmp = float_to_uint(tor, params->T_MIN, params->T_MAX, 12);

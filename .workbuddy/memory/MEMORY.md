@@ -31,8 +31,8 @@
 - **限位方向只由 TURN 决定，改 JOINTx_DIR（主手符号）绝不能翻限位**；翻 J2 限位会放行超出端点 0.65rad。
 - 切模式时 arm_mode_change_control_transit 把 relative_angle_set 重置为当前 relative_angle（防跳）。
 - 当前 J2（2026-12-16 起，用户确认可用）：**零点取机械端点** JOINT2_POS_MAX_RAD=2.41874599，ZERO=该值，MAX=0，MIN=-3.5812931；生效 rel ∈ [-3.5413, -0.04]（不含 0，靠 0.04 余量保护端点），主手中位映射到 >0 → 被夹到 -0.04，只能单向走 3.54 rad。JOINT2_DIR=1。J1 ±(端点)+0.04 余量，J3 offset=-0.9768 限位 [-0.1064,4.6273]，J4 ±2π-0.188。
-- `ARM_HAND4_ZERO 2350` 只对 J4 路径再减 2350 计数≈3.605rad，若主手端已减零点则重复（待实测：主手腕摆零位看 joint3_ecd≈0 还是 2350）。
+- **2026-12-21 已删除 `ARM_HAND4_ZERO 2350`**（用户要求去掉 J4 偏移）：`Arm_task.c:344` 现为 `joint_rad[3] = raw_ecd[3] * MOTOR_ECD_TO_RAD * joint_dir[3];`，J4（主手 ID3/joint3_ecd）不再额外减 2350 计数≈3.605rad；备份在 `.workbuddy/backup_20261221_j4zero/`。若主手端未自行减零点，J4 目标角会比原先大 3.605rad，留意 CUSTOM 门禁/软限位。
 
 ## 已排除的非 bug（勿再改）
 - VT03 的 s[1] 恒 0 是协议本身单开关；《DT7&DR16 手册》附录与 18B 帧表矛盾，以帧表/本项目 remote_control.h 为准。
-- Arm_custom_control()空函数；motor_gyro 死变量；MOTOR_ECD_TO_RAD=2π/4096 正确；main.c 里 arm_control_init() 被注释。
+- Arm_custom_control()空函数；motor_gyro 死变量；MOTOR_ECD_TO_RAD=2π/4096 正确；`Src/main.c:120 arm_control_init()` 是有调用的（仅 memset 主手 arm_ctrl，不动 Arm_rc_ctrl；旧笔记误记为"被注释"）。

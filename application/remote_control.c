@@ -268,6 +268,13 @@ void USART1_IRQHandler(void)
         }
    
     }
+    /* RX uses IDLE + double-buffer DMA. Only complete the HAL TX transfer here. */
+    if ((USART1->CR1 & USART_CR1_TCIE) && (USART1->SR & USART_SR_TC))
+    {
+        __HAL_UART_DISABLE_IT(&huart1, UART_IT_TC);
+        huart1.gState = HAL_UART_STATE_READY;
+        HAL_UART_TxCpltCallback(&huart1);
+    }
 }
 
 // ------------------- DBUS(DR16/DT7) 接收中断（USART3） -------------------

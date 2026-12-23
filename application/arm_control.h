@@ -43,5 +43,11 @@ extern void arm_control_init(void);
 void arm_frame_parse(volatile const uint8_t *buf, uint16_t len);
 #define ARM_CTRL_TIMEOUT_MS  500U   /* 超过 500ms 没收到帧才算离线(2026-12-16 放宽，避免偶发丢帧误触发离线 latch) */
 uint8_t arm_ctrl_is_online(void);
+/* 高 24 位为链路代次，低字节为 PB13 电平标记，单次 32 位读取。 */
+extern volatile uint32_t hand_load_sample;
+/* 原帧 data[14..29] = 标记、序号、14字节文本。只改运行参数，不写 Flash。 */
+extern volatile uint8_t vofa_mail[16];
+extern volatile uint8_t vofa_link;
+extern volatile float vofa_gravity_scale, vofa_head_kg, vofa_grip_nm;
 
 #endif

@@ -39,3 +39,4 @@ can\bsp_tx_ui.o: ../Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_tim.h
 can\bsp_tx_ui.o: ../Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_tim_ex.h
 can\bsp_tx_ui.o: ../Drivers/STM32F4xx_HAL_Driver/Inc/stm32f4xx_hal_uart.h
 can\bsp_tx_ui.o: ../application/struct_typedef.h
+can\bsp_tx_ui.o: ../application/arm_control.h
