@@ -44,10 +44,10 @@ extern arm_control_t arm_control;
 #define JOINT1_CAL_MAX_RAD   10.0616083145f
 #define JOINT1_CAL_ZERO_RAD (-3.58491611f)
 #define ARM_J1_BELT_RATIO    2.2767f         // 电机输出轴转数 / 底座转数
-#define JOINT1_TRAVEL_DEG    178.0f          // 底座两侧合计
+#define JOINT1_TRAVEL_DEG    360.0f          // 底座扣除两端余量后的总行程，负端位置不变
 #define JOINT1_MIN_RAD       (JOINT1_CAL_MIN_RAD - JOINT1_CAL_ZERO_RAD)
 #define JOINT1_MECH_MAX_RAD  (JOINT1_CAL_MAX_RAD - JOINT1_CAL_ZERO_RAD)
-#define JOINT1_WORK_MAX_RAD  (JOINT1_MIN_RAD + JOINT1_TRAVEL_DEG * (PI / 180.0f) * ARM_J1_BELT_RATIO)
+#define JOINT1_WORK_MAX_RAD  (JOINT1_MIN_RAD + JOINT1_TRAVEL_DEG * (PI / 180.0f) * ARM_J1_BELT_RATIO + 2.0f * ARM_MARGIN_RAD)
 #define JOINT1_MAX_RAD       ((JOINT1_WORK_MAX_RAD < JOINT1_MECH_MAX_RAD) ? JOINT1_WORK_MAX_RAD : JOINT1_MECH_MAX_RAD)
 
 /* J2（2026-12-16）：以下两个端点是电机反馈 pos，单位 rad。

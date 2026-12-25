@@ -93,24 +93,24 @@ void Arm_behaviour_set(arm_control_t *arm_set_struct)
     // 其余档位（中位/未识别）不清掉当前模式，保持上一次的选择。
     // 注：DT7 手册附录与它自己的帧结构表对 s1/s2 的位定义相互矛盾，
     //     若实测拨反了，把下面 sw1 / sw2 对调即可。
-    if (sw2 == RC_SW_UP)
-        arm_behaviour =  ARM_ZERO_FORCE;
-    else if (sw2 == RC_SW_DOWN)
-        arm_behaviour = ARM_ZERO_FORCE;
-    else if (sw1 == RC_SW_UP)
-        arm_behaviour = ARM_RELATIVE_ANGLE;
-    else if (sw1 == RC_SW_DOWN)
-        arm_behaviour = ARM_INIT_ANGLE;
+//    if (sw2 == RC_SW_UP)
+//        arm_behaviour =  ARM_ZERO_FORCE;
+//    else if (sw2 == RC_SW_DOWN)
+//        arm_behaviour = ARM_ZERO_FORCE;
+//    else if (sw1 == RC_SW_UP)
+//        arm_behaviour = ARM_RELATIVE_ANGLE;
+//    else if (sw1 == RC_SW_DOWN)
+//        arm_behaviour = ARM_INIT_ANGLE;
 
-    // 按键/自定义键：触发式，按下即切换并保持（优先级高于拨杆）
-    if (key & KEY_PRESSED_OFFSET_B || arm_set_struct->Arm_rc_ctrl->custom_l)
-        arm_behaviour = ARM_ZERO_FORCE;
-    else if (key & KEY_PRESSED_OFFSET_R)
-        arm_behaviour = ARM_INIT_ANGLE;
-    else if (key & KEY_PRESSED_OFFSET_X || arm_set_struct->Arm_rc_ctrl->custom_r)
-        arm_behaviour = ARM_RELATIVE_ANGLE;
-    else if (key & KEY_PRESSED_OFFSET_Z)
-        arm_behaviour = ARM_CUSTOM_ANGLE;
+//    // 按键/自定义键：触发式，按下即切换并保持（优先级高于拨杆）
+//    if (key & KEY_PRESSED_OFFSET_B || arm_set_struct->Arm_rc_ctrl->custom_l)
+//        arm_behaviour = ARM_ZERO_FORCE;
+//    else if (key & KEY_PRESSED_OFFSET_R)
+//        arm_behaviour = ARM_INIT_ANGLE;
+//    else if (key & KEY_PRESSED_OFFSET_X || arm_set_struct->Arm_rc_ctrl->custom_r)
+//        arm_behaviour = ARM_RELATIVE_ANGLE;
+//    else if (key & KEY_PRESSED_OFFSET_Z)
+//        arm_behaviour = ARM_CUSTOM_ANGLE;
 }
 
 void Arm_behaviour_control_set(fp32 *j1, fp32 *j2, fp32 *j3, fp32 *j4, arm_control_t *arm_behaviour_set_control)

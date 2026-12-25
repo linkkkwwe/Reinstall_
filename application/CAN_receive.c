@@ -1,6 +1,10 @@
 #include "CAN_receive.h"
 #include "main.h"
 #include "DMMotor.h"
+#include "feed_4310.h"
+#include "wheel_bench.h"
+#include "feed_speed_debug.h"
+#include "remote_control.h"
 #include "dm_motor_drv.h"
 #include "can_buffer.h"
 #include "cmsis_os.h"
@@ -72,6 +76,12 @@ void can_process_task(void const *pvParameters) {
         /* 2. 处理接收缓冲区数据（解析电机参数） */
         CAN_RxBuf_Process();
         now = HAL_GetTick();
+        /* 右拨杆中档 -> PB14 高电平，其他档拉低。 */
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14,
+            (get_remote_control_point()->rc.s[1] == RC_SW_MID) ? GPIO_PIN_SET : GPIO_PIN_RESET);
+        wheel_bench_tick(now);
+        feed_speed_debug_tick(now);
+        feed_tick(now);
         arm_can_diag.esr = hcan1.Instance->ESR;
         dm_feedback_check(&arm_can_diag.j4, CAN_joint4_MOTOR_ID, now, &j4_poll);
         dm_feedback_check(&arm_can_diag.grip, CAN_jiazhua_MOTOR_ID, now, &grip_poll);

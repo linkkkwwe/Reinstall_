@@ -3,6 +3,8 @@
 #include "task.h"
 #include "CAN_receive.h"
 #include "DMMotor.h"
+#include "feed_4310.h"
+#include "wheel_bench.h"
 #include "dm_motor_drv.h"
 extern CAN_HandleTypeDef hcan2;
 extern CAN_HandleTypeDef hcan1;
@@ -193,6 +195,12 @@ uint8_t CAN_RxBuf_Process(void) {
 
     /* 处理CAN1接收缓冲区 */
     while (CAN_RingBuf_Read(&can1_rx_buf, &frame) == 0) {
+        /* CAN1 两个 3508 先分流，避免编码器高字节被当成达妙的电机编号。 */
+        if (frame.std_id == CAN_3508_M1_ID || frame.std_id == CAN_3508_M2_ID) {
+            wheel_receive(frame.std_id, frame.data, frame.len, frame.rx_time_ms);
+            ++process_cnt;
+            continue;
+        }
         process_cnt++;
         /* 解析CAN1接收的数据（达妙电机/底盘电机） */
         if (frame.len == 8U)
@@ -267,6 +275,9 @@ uint8_t CAN_RxBuf_Process(void) {
     while (CAN_RingBuf_Read(&can2_rx_buf, &frame) == 0) {
         process_cnt++;
         switch (frame.std_id) {
+            case FEED_RX:
+                feed_receive(frame.data, frame.len, frame.rx_time_ms);
+                break;
             case CAN_3508_M1_ID:
             case CAN_3508_M2_ID:
             case CAN_3508_M3_ID:

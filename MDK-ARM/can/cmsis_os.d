@@ -16,4 +16,4 @@ can\cmsis_os.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/timers.h
 can\cmsis_os.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/queue.h
 can\cmsis_os.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/semphr.h
 can\cmsis_os.o: ../Middlewares/Third_Party/FreeRTOS/Source/include/event_groups.h
-can\cmsis_os.o: ../Drivers/CMSIS/Include/cmsis_armcc.h
+can\cmsis_os.o: E:\keil\ARM\PACK\ARM\CMSIS\5.9.0\CMSIS\Core\Include\cmsis_armcc.h

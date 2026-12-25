@@ -846,6 +846,21 @@
               <FilePath>..\application\DMMotor.c</FilePath>
             </File>
             <File>
+              <FileName>feed_4310.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\application\feed_4310.c</FilePath>
+            </File>
+            <File>
+              <FileName>feed_speed_debug.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\application\feed_speed_debug.c</FilePath>
+            </File>
+            <File>
+              <FileName>wheel_bench.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>..\application\wheel_bench.c</FilePath>
+            </File>
+            <File>
               <FileName>DJIMotor.c</FileName>
               <FileType>1</FileType>
               <FilePath>..\application\DJIMotor.c</FilePath>

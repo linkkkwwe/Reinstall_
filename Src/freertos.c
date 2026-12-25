@@ -37,7 +37,7 @@
 /* USER CODE BEGIN PTD */
 osThreadId arm_task_handle;
 osThreadId chassic_task_handle;
-osThreadId joint_task_handle;  // ÐÂÔö£º¼Ð×¦ÈÎÎñ¾ä±ú
+osThreadId joint_task_handle;  // ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½×¦ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½
 osThreadId can_task_handle;
 /* USER CODE END PTD */
 
@@ -59,7 +59,7 @@ osThreadId defaultTaskHandle;
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN FunctionPrototypes */
-void joint_task(void const *pvParameters);  // ÐÂÔö£ºÉùÃ÷¼Ð×¦ÈÎÎñº¯Êý
+void joint_task(void const *pvParameters);  // ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½×¦ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½
 /* USER CODE END FunctionPrototypes */
 
 void StartDefaultTask(void const * argument);
@@ -131,7 +131,7 @@ void MX_FREERTOS_Init(void) {
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
-  // »úÐµ±ÛÈÎÎñ£¨Ô­ÓÐ£©
+  // ï¿½ï¿½Ðµï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ô­ï¿½Ð£ï¿½
   osThreadDef(arm_taskhandle, arm_task, osPriorityRealtime, 0, 1024);
   arm_task_handle = osThreadCreate(osThread(arm_taskhandle), NULL);
   
@@ -148,14 +148,12 @@ void MX_FREERTOS_Init(void) {
   osThreadDef(joint_taskhandle, joint_task, osPriorityNormal+1, 0, 256);
   joint_task_handle = osThreadCreate(osThread(joint_taskhandle), NULL);
 	
-	// ²ÃÅÐÏµÍ³ÈÎÎñ³õÊ¼»¯£¨ÐÞÕý´Ë´¦£©
+	// ï¿½ï¿½ï¿½ï¿½ÏµÍ³ï¿½ï¿½ï¿½ï¿½ï¿½Ê¼ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½ï¿½Ë´ï¿½ï¿½ï¿½
    Judge_Task_Init();
 	
-	 // ´´½¨ UI ÏÔÊ¾ÈÎÎñ 
+	 // ï¿½ï¿½ï¿½ï¿½ UI ï¿½ï¿½Ê¾ï¿½ï¿½ï¿½ï¿½ 
   Create_UI_Display_Task();
   /* USER CODE END RTOS_THREADS */
-	
-	
 
 }
 
